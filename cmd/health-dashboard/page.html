@@ -689,12 +689,16 @@
         function draw() {
           graph.replaceChildren(); tbody.replaceChildren();
           const max=Math.max(1,...days.flatMap(d=>[d.value??0,average.checked?(d.average??0):0]));
-          const x=i=>40+(i+0.5)*840/days.length, y=v=>200-v/max*175;
-          const axis=svg("line",{x1:40,x2:880,y1:200,y2:200,class:"grid"});graph.append(axis);
+          const x=i=>65+(i+0.5)*815/days.length, y=v=>200-v/max*175;
+          for (const value of [0,max/2,max]) {
+            const line=svg("line",{x1:65,x2:880,y1:y(value),y2:y(value),class:"grid"}); graph.append(line);
+            const label=svg("text",{x:60,y:y(value)+4,"text-anchor":"end",class:"axis"});label.textContent=new Intl.NumberFormat(undefined,{maximumFractionDigits:1}).format(value);graph.append(label);
+          }
+          const unitLabel=svg("text",{x:65,y:12,"text-anchor":"start",class:"axis"});unitLabel.textContent=unit;graph.append(unitLabel);
           let points=[];
           days.forEach((d,i)=>{
             const row=document.createElement("tr"); for (const text of [d.date+(d.in_progress?" · in progress":""),format(d.value),format(d.average)]) {const cell=document.createElement("td");cell.textContent=text;row.append(cell)} tbody.append(row);
-            if(d.value!==null){const height=Math.max(1,200-y(d.value)); const bar=svg("rect",{x:x(i)-Math.max(0.5,420/days.length-1),y:200-height,width:Math.max(1,840/days.length-2),height,class:d.in_progress?"bar today":"bar"});const title=svg("title",{});title.textContent=d.date+" · "+format(d.value)+(d.in_progress?" · in progress":"");bar.append(title);graph.append(bar)}
+            if(d.value!==null){const height=Math.max(1,200-y(d.value)); const bar=svg("rect",{x:x(i)-Math.max(0.5,407.5/days.length-1),y:200-height,width:Math.max(1,815/days.length-2),height,tabindex:0,role:"img","aria-label":d.date+" · "+format(d.value)+(d.in_progress?" · in progress":""),class:d.in_progress?"bar today":"bar"});const title=svg("title",{});title.textContent=d.date+" · "+format(d.value)+(d.in_progress?" · in progress":"");bar.append(title);graph.append(bar)}
             if(average.checked && d.average!==null) points.push(`${x(i)},${y(d.average)}`); else {if(points.length>1)graph.append(svg("polyline",{points:points.join(" "),class:"average"}));points=[]}
           });
           if(points.length>1)graph.append(svg("polyline",{points:points.join(" "),class:"average"}));
