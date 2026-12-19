@@ -2,7 +2,7 @@
 
 A personal health hub for collecting and exploring health and environmental data. The first version will import data from a Fitbit Air through the Google Health API and present historical charts and simple trends in a private web interface.
 
-This repository currently contains an initial plan, not a working application.
+The local dashboard currently imports the existing sample and displays daily sleep duration. The remaining metrics and Google Health synchronization are planned.
 
 ## First version
 
@@ -65,6 +65,34 @@ Google OAuth is used to authorize data access; it is distinct from controlling a
 - [Google Health API data access and authorization](https://developers.google.com/health/migration/data-access)
 - [Domain glossary](GLOSSARY.md)
 
-## Daily sleep duration
+## One-time Google Health retrieval
 
-After fetching the sample data, run `go run ./cmd/sleep-duration` to display daily sleep duration from `private/health-data.json`. Use `-input path/to/export.json` to read a different health-fetch export. The command sums the reported minutes asleep across all sessions, including naps, by each session's local end date. Dates without sleep sessions are shown as `no data`; they are not assumed to have zero sleep. The output contains personal health information.
+This local command retrieves the last 30 calendar days (including today) of reconciled sleep sessions, step intervals, daily resting heart rate, and daily HRV. It saves the complete API response pages as JSON; steps are intervals, not yet daily totals. Daily dates and civil-time filters use the computer's local timezone. Results depend on device support, account permissions and available data.
+
+1. In Google Cloud, enable the Google Health API. Under Google Auth Platform, set the audience to External and Testing and add the personal Google Account linked to your Google Health profile as a test user.
+2. In Data Access, add these read-only scopes:
+   - `https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly`
+   - `https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly`
+   - `https://www.googleapis.com/auth/googlehealth.sleep.readonly`
+3. Create a Web application OAuth client with the exact redirect URI `https://localhost:8080/oauth/callback`. Download its JSON and save it as `private/client_secret.json`. Do not share or commit it. If you change the redirect URI later, download the JSON again.
+4. Install [mkcert](https://github.com/FiloSottile/mkcert) and run the following locally. `mkcert -install` adds a local certificate authority to your system/browser trust stores and may request your system password. Protect its private root key; see the mkcert documentation.
+
+   ```sh
+   mkdir -p private
+   chmod 700 private
+   mkcert -install
+   mkcert -cert-file private/localhost.pem -key-file private/localhost-key.pem localhost
+   chmod 600 private/localhost-key.pem private/client_secret.json
+   ```
+
+5. Run `go run ./cmd/health-fetch`, open the displayed URL in your normal browser on the same computer, and grant the three read permissions. The callback listens only on localhost. The command checks that the Google account is linked to Google Health and writes `private/health-data.json` with owner-only permissions. It will not overwrite an existing file; move or delete that file before another run. OAuth tokens are held only in memory and a new authorization is needed each run.
+
+The `private/` directory is Git-ignored. Keep its contents and your health data private, including backups. To choose other file paths, see `go run ./cmd/health-fetch -h`; ensure those paths are protected and excluded from Git. A denied permission or failed API request stops the retrieval without saving a partial output. No data is imported until the account owner completes Google consent.
+
+## Local sleep dashboard
+
+After creating the local certificate and fetching the sample as described above, run `go run ./cmd/health-dashboard` and open [https://localhost:8443](https://localhost:8443). The dashboard listens only on localhost and requires no separate login.
+
+On first start, the application imports sleep sessions from `private/health-data.json` into `private/health.db`. It imports the sample only once; later starts use the database even if the sample is unavailable. Both files contain personal health information and are excluded from Git. The chart includes naps by each session's local end date, uses green for at least 7 hours, yellow for more than 6 but less than 7 hours, and red for 6 hours or less, marks incomplete days and today, and offers date ranges and an optional seven-day average. Hover over the chart to see each day's reading, or focus it and use the arrow keys. Select Custom dates to choose an inclusive start and end date (up to 100 years). No Google connection is needed to view imported data.
+
+Use `go run ./cmd/health-dashboard -h` to configure the database, sample, certificate, key, or HTTPS port. Keep custom paths private and out of version control. The dashboard currently shows sleep only; the other metrics and automatic sync belong to the broader project.

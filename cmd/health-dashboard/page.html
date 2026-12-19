@@ -1,0 +1,672 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sleep · Private Health</title>
+    <style>
+      :root {
+        font-family:
+          system-ui,
+          -apple-system,
+          sans-serif;
+        color: #192c30;
+        background: #f3f6f4;
+      }
+      body {
+        margin: 0;
+      }
+      main {
+        max-width: 1050px;
+        margin: auto;
+        padding: 2rem 1.25rem 4rem;
+      }
+      header {
+        margin-bottom: 2rem;
+      }
+      .eyebrow {
+        color: #47726a;
+        text-transform: uppercase;
+        letter-spacing: 0.12em;
+        font-size: 0.75rem;
+        font-weight: 700;
+      }
+      h1 {
+        font-size: clamp(2rem, 6vw, 3rem);
+        letter-spacing: -0.04em;
+        margin: 0.3rem 0;
+      }
+      p {
+        line-height: 1.5;
+        color: #516764;
+      }
+      .card {
+        background: #fff;
+        border: 1px solid #dbe6e1;
+        border-radius: 16px;
+        padding: 1.25rem;
+        box-shadow: 0 8px 30px #2145380a;
+      }
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: end;
+        gap: 1.25rem;
+        justify-content: space-between;
+      }
+      .controls {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 1rem;
+      }
+      select,
+      input[type="date"],
+      button {
+        font: inherit;
+        padding: 0.5rem;
+        border: 1px solid #b6c9c1;
+        border-radius: 8px;
+        background: white;
+      }
+      button {
+        cursor: pointer;
+        color: #fff;
+        background: #2a7c68;
+      }
+      label {
+        font-size: 0.9rem;
+      }
+      input {
+        accent-color: #2a7c68;
+      }
+      svg {
+        width: 100%;
+        height: auto;
+        display: block;
+        overflow: visible;
+      }
+      .chart {
+        margin-top: 2rem;
+        min-height: 220px;
+        position: relative;
+        touch-action: pan-y;
+      }
+      .chart-readout {
+        min-height: 1.5rem;
+        margin: 0.25rem 0;
+        color: #304b44;
+      }
+      .chart-tooltip {
+        position: absolute;
+        top: 0.5rem;
+        z-index: 1;
+        pointer-events: none;
+        padding: 0.5rem 0.7rem;
+        border-radius: 8px;
+        background: #203c37;
+        color: white;
+        font-size: 0.85rem;
+        box-shadow: 0 3px 12px #0003;
+        max-width: 90%;
+        box-sizing: border-box;
+      }
+      .hover-line {
+        stroke: #365c52;
+        stroke-width: 1;
+        stroke-dasharray: 3 3;
+      }
+      .hover-date {
+        font-size: 13px;
+        font-weight: 700;
+        fill: #203c37;
+      }
+      .custom-dates {
+        display: flex;
+        align-items: end;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+      }
+      .custom-dates[hidden],
+      .chart-tooltip[hidden] {
+        display: none;
+      }
+      .custom-dates label {
+        display: grid;
+        gap: 0.3rem;
+      }
+      .axis {
+        fill: #647b74;
+        font-size: 12px;
+      }
+      .grid {
+        stroke: #e3ece8;
+        stroke-width: 1;
+      }
+      .bar {
+        fill: #4f9d88;
+      }
+      .below-goal {
+        fill: #a74c55;
+      }
+      .near-goal {
+        fill: #d0a034;
+      }
+      .partial {
+        fill: #768996;
+      }
+      .goal-line {
+        stroke: #405d56;
+        stroke-width: 1.5;
+        stroke-dasharray: 6 4;
+      }
+      .goal-label {
+        font-size: 12px;
+        font-weight: 700;
+        fill: #405d56;
+      }
+      .today {
+        stroke: #203c37;
+        stroke-width: 1.5;
+      }
+      .average {
+        fill: none;
+        stroke: #304d92;
+        stroke-width: 2.5;
+      }
+      .legend {
+        display: flex;
+        gap: 1rem;
+        flex-wrap: wrap;
+        font-size: 0.85rem;
+        color: #516764;
+      }
+      .swatch {
+        display: inline-block;
+        width: 0.7rem;
+        height: 0.7rem;
+        border-radius: 2px;
+        margin-right: 0.35rem;
+        background: #4f9d88;
+      }
+      .swatch.below-goal {
+        background: #a74c55;
+      }
+      .swatch.near-goal {
+        background: #d0a034;
+      }
+      .swatch.partial {
+        background: #768996;
+      }
+      .swatch.average {
+        background: #304d92;
+      }
+      .scroll {
+        max-height: 26rem;
+        overflow: auto;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        text-align: left;
+        font-size: 0.9rem;
+      }
+      th,
+      td {
+        padding: 0.65rem;
+        border-bottom: 1px solid #e8efeb;
+      }
+      th {
+        position: sticky;
+        top: 0;
+        background: white;
+      }
+      details {
+        margin-top: 1.5rem;
+      }
+      summary {
+        cursor: pointer;
+        font-weight: 600;
+      }
+      #status {
+        min-height: 1.5rem;
+        color: #536b62;
+      }
+      .sr {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="eyebrow">Private Health</div>
+        <h1>Sleep duration</h1>
+        <p>
+          Your daily time asleep, including naps. Each session belongs to the
+          local date it ended.
+        </p>
+      </header>
+      <section class="card" aria-labelledby="chart-heading">
+        <div class="toolbar">
+          <div>
+            <h2 id="chart-heading">Daily sleep</h2>
+            <p>
+              Your goal is 7 hours a day. Missing days are gaps; incomplete days
+              show the known time asleep.
+            </p>
+          </div>
+          <div class="controls">
+            <label
+              >Period
+              <select id="range">
+                <option value="30d">30 days</option>
+                <option value="90d">90 days</option>
+                <option value="1y">1 year</option>
+                <option value="all">All history</option>
+                <option value="custom">Custom dates</option>
+              </select></label
+            ><label><input type="checkbox" id="avg" /> 7-day average</label>
+          </div>
+        </div>
+        <form id="custom-dates" class="custom-dates" hidden>
+          <label
+            >Start date <input id="start-date" type="date" required /></label
+          ><label>End date <input id="end-date" type="date" required /></label
+          ><button type="submit">Apply dates</button>
+        </form>
+        <p id="status" role="status"></p>
+        <div class="legend">
+          <span><i class="swatch"></i>7-hour goal met</span
+          ><span><i class="swatch near-goal"></i>Over 6h, below 7h</span
+          ><span><i class="swatch below-goal"></i>6h or less</span
+          ><span
+            ><i class="swatch partial"></i>Incomplete (triangle means
+            unknown)</span
+          ><span
+            ><i class="swatch" style="outline: 1.5px solid #203c37"></i>Today
+            (in progress)</span
+          ><span id="average-legend" hidden
+            ><i class="swatch average"></i>7-day average</span
+          >
+        </div>
+        <div class="chart">
+          <svg
+            id="chart"
+            viewBox="0 0 900 250"
+            tabindex="0"
+            role="img"
+            aria-label="Daily sleep duration chart with a 7-hour goal. Move across the chart or use the arrow keys to inspect each day. A detailed table follows."
+          ></svg>
+          <div id="chart-tooltip" class="chart-tooltip" hidden></div>
+        </div>
+        <p id="chart-readout" class="chart-readout" aria-live="polite">
+          Hover over the chart to inspect a day.
+        </p>
+        <details>
+          <summary>View daily values</summary>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Time asleep</th>
+                  <th>7-hour goal</th>
+                  <th>7-day average</th>
+                </tr>
+              </thead>
+              <tbody id="days"></tbody>
+            </table>
+          </div>
+        </details>
+      </section>
+    </main>
+    <script>
+      const range = document.querySelector("#range");
+      const toggle = document.querySelector("#avg");
+      const chart = document.querySelector("#chart");
+      const body = document.querySelector("#days");
+      const status = document.querySelector("#status");
+      const form = document.querySelector("#custom-dates");
+      const startDate = document.querySelector("#start-date");
+      const endDate = document.querySelector("#end-date");
+      const tooltip = document.querySelector("#chart-tooltip");
+      const readout = document.querySelector("#chart-readout");
+      const left = 40,
+        width = 840,
+        baseline = 200,
+        goalMinutes = 7 * 60,
+        nearGoalMinutes = 6 * 60;
+      let values = [],
+        selected = -1,
+        request;
+
+      function duration(n) {
+        const rounded = Math.round(n);
+        return (
+          Math.floor(rounded / 60) +
+          "h " +
+          String(rounded % 60).padStart(2, "0") +
+          "m"
+        );
+      }
+      function goalStatus(d) {
+        if (d.minutes === null && !d.incomplete) return "No data";
+        if (d.minutes !== null && d.minutes >= goalMinutes)
+          return d.incomplete ? "Goal met (incomplete)" : "Goal met";
+        if (d.incomplete) return "Goal unknown (incomplete)";
+        const status =
+          d.minutes > nearGoalMinutes ? "Over 6h, below goal" : "6h or less";
+        return status + (d.in_progress ? " so far" : "");
+      }
+      function reading(d) {
+        let text =
+          d.minutes === null
+            ? d.incomplete
+              ? "Unknown (incomplete)"
+              : "No data"
+            : duration(d.minutes) + (d.incomplete ? " · incomplete" : "");
+        if (d.in_progress) text += " · in progress";
+        return text;
+      }
+      function svg(name, attrs) {
+        const element = document.createElementNS(
+          "http://www.w3.org/2000/svg",
+          name,
+        );
+        for (const [key, value] of Object.entries(attrs))
+          element.setAttribute(key, value);
+        return element;
+      }
+      function label(x, y, text, anchor = "middle", className = "axis") {
+        const element = svg("text", {
+          x,
+          y,
+          "text-anchor": anchor,
+          class: className,
+        });
+        element.textContent = text;
+        chart.append(element);
+        return element;
+      }
+      function clearSelection() {
+        selected = -1;
+        tooltip.hidden = true;
+        readout.textContent = "Hover over the chart to inspect a day.";
+        chart.querySelector("#hover-guide")?.remove();
+        chart
+          .querySelectorAll(".axis-end")
+          .forEach((e) => (e.style.visibility = ""));
+      }
+      function inspectDay(index) {
+        if (index < 0 || index >= values.length) return;
+        const d = values[index],
+          x = left + ((index + 0.5) * width) / values.length;
+        selected = index;
+        chart.querySelector("#hover-guide")?.remove();
+        chart
+          .querySelectorAll(".axis-end")
+          .forEach((e) => (e.style.visibility = "hidden"));
+        const guide = svg("g", { id: "hover-guide", "pointer-events": "none" });
+        guide.append(
+          svg("line", {
+            x1: x,
+            x2: x,
+            y1: 20,
+            y2: baseline,
+            class: "hover-line",
+          }),
+        );
+        const date = svg("text", {
+          x: Math.max(left + 38, Math.min(left + width - 38, x)),
+          y: 225,
+          "text-anchor": "middle",
+          class: "hover-date",
+        });
+        date.textContent = d.date;
+        guide.append(date);
+        chart.append(guide);
+        let text = d.date + " · " + reading(d) + " · " + goalStatus(d);
+        if (toggle.checked && d.average_minutes !== null)
+          text += " · 7-day average " + duration(d.average_minutes);
+        readout.textContent = text;
+        tooltip.textContent = text;
+        tooltip.hidden = false;
+        const chartWidth = chart.getBoundingClientRect().width;
+        const desired = (x / 900) * chartWidth + 12;
+        tooltip.style.left =
+          Math.max(0, Math.min(desired, chartWidth - tooltip.offsetWidth)) +
+          "px";
+      }
+      function render() {
+        chart.replaceChildren();
+        body.replaceChildren();
+        clearSelection();
+        document.querySelector("#average-legend").hidden = !toggle.checked;
+        let max = goalMinutes;
+        for (const d of values)
+          max = Math.max(
+            max,
+            d.minutes ?? 0,
+            toggle.checked ? (d.average_minutes ?? 0) : 0,
+          );
+        const top = Math.ceil(max / 120) * 120,
+          height = 180,
+          step = width / Math.max(values.length, 1);
+        for (let i = 0; i <= 3; i++) {
+          const y = baseline - (i * height) / 3;
+          chart.append(
+            svg("line", {
+              x1: left,
+              x2: left + width,
+              y1: y,
+              y2: y,
+              class: "grid",
+            }),
+          );
+          label(
+            left - 8,
+            y + 4,
+            Math.round(((top * i) / 3 / 60) * 10) / 10 + "h",
+            "end",
+          );
+        }
+        let path = "";
+        values.forEach((d, i) => {
+          const x = left + i * step;
+          if (d.minutes !== null) {
+            const h = (d.minutes / top) * height;
+            chart.append(
+              svg("rect", {
+                x: x + step * 0.1,
+                y: baseline - h,
+                width: Math.max(0.5, step * 0.8),
+                height: Math.max(d.minutes === 0 ? 1 : 0, h),
+                class:
+                  "bar" +
+                  (d.incomplete
+                    ? " partial"
+                    : d.minutes >= goalMinutes
+                      ? ""
+                      : d.minutes > nearGoalMinutes
+                        ? " near-goal"
+                        : " below-goal") +
+                  (d.in_progress ? " today" : ""),
+              }),
+            );
+          } else if (d.incomplete) {
+            chart.append(
+              svg("path", {
+                d: `M ${x + step / 2} ${baseline - 8} l -4 8 h 8 Z`,
+                class: "partial" + (d.in_progress ? " today" : ""),
+              }),
+            );
+          }
+          if (toggle.checked && d.average_minutes !== null) {
+            const y = baseline - (d.average_minutes / top) * height;
+            path += (path ? " L" : "M") + (x + step / 2) + " " + y;
+          } else if (path) {
+            chart.append(svg("path", { d: path, class: "average" }));
+            path = "";
+          }
+          const tr = document.createElement("tr");
+          for (const text of [
+            d.date,
+            reading(d),
+            goalStatus(d),
+            toggle.checked && d.average_minutes !== null
+              ? duration(d.average_minutes)
+              : "—",
+          ]) {
+            const td = document.createElement("td");
+            td.textContent = text;
+            tr.append(td);
+          }
+          body.append(tr);
+        });
+        if (path) chart.append(svg("path", { d: path, class: "average" }));
+        const goalY = baseline - (goalMinutes / top) * height;
+        chart.append(
+          svg("line", {
+            x1: left,
+            x2: left + width,
+            y1: goalY,
+            y2: goalY,
+            class: "goal-line",
+          }),
+        );
+        label(left + width, goalY - 5, "7h", "end", "goal-label");
+        if (values.length) {
+          label(left, 225, values[0].date, "start", "axis axis-end");
+          label(
+            left + width,
+            225,
+            values[values.length - 1].date,
+            "end",
+            "axis axis-end",
+          );
+          const hitArea = svg("rect", {
+            x: left,
+            y: 20,
+            width,
+            height,
+            fill: "transparent",
+          });
+          hitArea.addEventListener("pointermove", (event) => {
+            const point = chart.createSVGPoint();
+            point.x = event.clientX;
+            point.y = event.clientY;
+            const position = point.matrixTransform(
+              chart.getScreenCTM().inverse(),
+            );
+            inspectDay(
+              Math.max(
+                0,
+                Math.min(
+                  values.length - 1,
+                  Math.floor(((position.x - left) / width) * values.length),
+                ),
+              ),
+            );
+          });
+          hitArea.addEventListener("pointerleave", clearSelection);
+          chart.append(hitArea);
+        }
+      }
+      async function load(params) {
+        if (request) request.abort();
+        request = new AbortController();
+        status.textContent = "Loading sleep history…";
+        try {
+          const response = await fetch("/api/sleep?" + params, {
+            cache: "no-store",
+            signal: request.signal,
+          });
+          if (!response.ok)
+            throw Error(
+              response.status === 400
+                ? (await response.text()).trim()
+                : "Unable to load sleep history.",
+            );
+          values = await response.json();
+          status.textContent = values.some(
+            (d) => d.minutes !== null || d.incomplete,
+          )
+            ? ""
+            : "No sleep records for this period.";
+          render();
+        } catch (error) {
+          if (error.name === "AbortError") return;
+          status.textContent = error.message || "Unable to load sleep history.";
+          chart.replaceChildren();
+          body.replaceChildren();
+          clearSelection();
+        }
+      }
+      range.addEventListener("change", () => {
+        form.hidden = range.value !== "custom";
+        if (range.value === "custom") {
+          if (!startDate.value && values.length)
+            startDate.value = values[0].date;
+          if (!endDate.value && values.length)
+            endDate.value = values[values.length - 1].date;
+        } else {
+          load(new URLSearchParams({ range: range.value }));
+        }
+      });
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (
+          !startDate.value ||
+          !endDate.value ||
+          startDate.value > endDate.value
+        ) {
+          status.textContent = "Choose a start date on or before the end date.";
+          return;
+        }
+        load(
+          new URLSearchParams({
+            range: "custom",
+            start: startDate.value,
+            end: endDate.value,
+          }),
+        );
+      });
+      toggle.addEventListener("change", render);
+      chart.addEventListener("keydown", (event) => {
+        if (
+          !values.length ||
+          !["ArrowLeft", "ArrowRight", "Home", "End", "Escape"].includes(
+            event.key,
+          )
+        )
+          return;
+        event.preventDefault();
+        if (event.key === "Escape") {
+          clearSelection();
+          return;
+        }
+        if (event.key === "Home") inspectDay(0);
+        else if (event.key === "End") inspectDay(values.length - 1);
+        else
+          inspectDay(
+            selected < 0
+              ? 0
+              : Math.max(
+                  0,
+                  Math.min(
+                    values.length - 1,
+                    selected + (event.key === "ArrowRight" ? 1 : -1),
+                  ),
+                ),
+          );
+      });
+      chart.addEventListener("blur", clearSelection);
+      load(new URLSearchParams({ range: range.value }));
+    </script>
+  </body>
+</html>

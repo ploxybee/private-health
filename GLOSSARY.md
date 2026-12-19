@@ -12,3 +12,6 @@ A type of information about a person's surroundings tracked over time, such as r
 
 **Trend**:
 A view of how a **health metric** or **environmental metric** changes over time.
+
+**Daily sleep duration**:
+The total time asleep across all sleep sessions, including naps, ending on the same local date.
