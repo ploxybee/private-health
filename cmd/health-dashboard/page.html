@@ -682,12 +682,35 @@
       for (const card of document.querySelectorAll(".metric-card")) {
         const metric = card.dataset.metric, unit = card.dataset.unit;
         const content = card.querySelector(".metric-content");
-        content.innerHTML = `<div class="controls"><label>Period <select><option value="30d">30 days</option><option value="90d">90 days</option><option value="1y">1 year</option><option value="all">All history</option></select></label><label><input type="checkbox"> 7-day average</label></div><p class="metric-status" role="status"></p><svg viewBox="0 0 900 250" role="img" aria-label="Daily values; detailed table follows"></svg><details><summary>View daily values</summary><div class="scroll"><table><thead><tr><th>Date</th><th>Value</th><th>7-day average</th></tr></thead><tbody></tbody></table></div></details>`;
+        content.innerHTML = `<div class="controls"><label>Period <select><option value="30d">30 days</option><option value="90d">90 days</option><option value="1y">1 year</option><option value="all">All history</option></select></label><label><input type="checkbox"> 7-day average</label></div><p class="metric-status" role="status"></p><div class="chart"><svg viewBox="0 0 900 250" tabindex="0" role="img" aria-label="Daily values. Move across the chart or use the arrow keys to inspect each day. A detailed table follows."></svg><div class="chart-tooltip" hidden></div></div><p class="chart-readout" aria-live="polite">Hover over the chart to inspect a day.</p><details><summary>View daily values</summary><div class="scroll"><table><thead><tr><th>Date</th><th>Value</th><th>7-day average</th></tr></thead><tbody></tbody></table></div></details>`;
         const select=content.querySelector("select"), average=content.querySelector("input"), status=content.querySelector(".metric-status"), graph=content.querySelector("svg"), tbody=content.querySelector("tbody");
-        let days=[], controller;
+        const tooltip=content.querySelector(".chart-tooltip"), readout=content.querySelector(".chart-readout");
+        let days=[], controller, selected=-1;
         const format = v => v === null ? "No data" : new Intl.NumberFormat(undefined,{maximumFractionDigits:1}).format(v) + " " + unit;
+        function clearMetricSelection() {
+          selected=-1; tooltip.hidden=true;
+          readout.textContent="Hover over the chart to inspect a day.";
+          graph.querySelector(".metric-hover-guide")?.remove();
+          graph.querySelectorAll(".metric-axis-end").forEach(e=>e.style.visibility="");
+        }
+        function inspectMetricDay(index) {
+          if(index<0 || index>=days.length) return;
+          selected=index;
+          const d=days[index], x=65+(index+0.5)*815/days.length;
+          graph.querySelector(".metric-hover-guide")?.remove();
+          graph.querySelectorAll(".metric-axis-end").forEach(e=>e.style.visibility="hidden");
+          const guide=svg("g",{class:"metric-hover-guide","pointer-events":"none"});
+          guide.append(svg("line",{x1:x,x2:x,y1:20,y2:200,class:"hover-line"}));
+          const date=svg("text",{x:Math.max(103,Math.min(842,x)),y:225,"text-anchor":"middle",class:"hover-date"});
+          date.textContent=d.date;guide.append(date);graph.append(guide);
+          let text=d.date+" · "+format(d.value)+(d.in_progress?" · in progress":"");
+          if(average.checked && d.average!==null) text+=" · 7-day average "+format(d.average);
+          readout.textContent=text;tooltip.textContent=text;tooltip.hidden=false;
+          const chartWidth=graph.getBoundingClientRect().width;
+          tooltip.style.left=Math.max(0,Math.min((x/900)*chartWidth+12,chartWidth-tooltip.offsetWidth))+"px";
+        }
         function draw() {
-          graph.replaceChildren(); tbody.replaceChildren();
+          graph.replaceChildren(); tbody.replaceChildren(); clearMetricSelection();
           const max=Math.max(1,...days.flatMap(d=>[d.value??0,average.checked?(d.average??0):0]));
           const x=i=>65+(i+0.5)*815/days.length, y=v=>200-v/max*175;
           for (const value of [0,max/2,max]) {
@@ -698,17 +721,34 @@
           let points=[];
           days.forEach((d,i)=>{
             const row=document.createElement("tr"); for (const text of [d.date+(d.in_progress?" · in progress":""),format(d.value),format(d.average)]) {const cell=document.createElement("td");cell.textContent=text;row.append(cell)} tbody.append(row);
-            if(d.value!==null){const height=Math.max(1,200-y(d.value)); const bar=svg("rect",{x:x(i)-Math.max(0.5,407.5/days.length-1),y:200-height,width:Math.max(1,815/days.length-2),height,tabindex:0,role:"img","aria-label":d.date+" · "+format(d.value)+(d.in_progress?" · in progress":""),class:d.in_progress?"bar today":"bar"});const title=svg("title",{});title.textContent=d.date+" · "+format(d.value)+(d.in_progress?" · in progress":"");bar.append(title);graph.append(bar)}
+            if(d.value!==null){const height=Math.max(1,200-y(d.value)); const bar=svg("rect",{x:x(i)-Math.max(0.5,407.5/days.length-1),y:200-height,width:Math.max(1,815/days.length-2),height,class:d.in_progress?"bar today":"bar"});const title=svg("title",{});title.textContent=d.date+" · "+format(d.value)+(d.in_progress?" · in progress":"");bar.append(title);graph.append(bar)}
             if(average.checked && d.average!==null) points.push(`${x(i)},${y(d.average)}`); else {if(points.length>1)graph.append(svg("polyline",{points:points.join(" "),class:"average"}));points=[]}
           });
           if(points.length>1)graph.append(svg("polyline",{points:points.join(" "),class:"average"}));
-          if(days.length){for(const [idx,anchor] of [[0,"start"],[days.length-1,"end"]]){const text=svg("text",{x:x(idx),y:225,"text-anchor":anchor,class:"axis"});text.textContent=days[idx].date;graph.append(text)}}
+          if(days.length){for(const [idx,anchor] of [[0,"start"],[days.length-1,"end"]]){const text=svg("text",{x:x(idx),y:225,"text-anchor":anchor,class:"axis metric-axis-end"});text.textContent=days[idx].date;graph.append(text)}
+            const hitArea=svg("rect",{x:65,y:20,width:815,height:180,fill:"transparent"});
+            hitArea.addEventListener("pointermove",event=>{
+              const point=graph.createSVGPoint();point.x=event.clientX;point.y=event.clientY;
+              const position=point.matrixTransform(graph.getScreenCTM().inverse());
+              inspectMetricDay(Math.max(0,Math.min(days.length-1,Math.floor((position.x-65)/815*days.length))));
+            });
+            hitArea.addEventListener("pointerleave",clearMetricSelection);graph.append(hitArea);
+          }
         }
         async function loadMetric(){
           controller?.abort();controller=new AbortController();status.textContent="Loading…";
-          try {const response=await fetch(`/api/${metric}?range=${select.value}`,{cache:"no-store",signal:controller.signal});if(!response.ok)throw Error("Unable to load history.");days=await response.json();status.textContent=days.some(d=>d.value!==null)?"Missing days are gaps; today is in progress.":"No records for this period.";draw()}catch(e){if(e.name!=="AbortError")status.textContent=e.message}
+          try {const response=await fetch(`/api/${metric}?range=${select.value}`,{cache:"no-store",signal:controller.signal});if(!response.ok)throw Error("Unable to load history.");days=await response.json();status.textContent=days.some(d=>d.value!==null)?"Missing days are gaps; today is in progress.":"No records for this period.";draw()}catch(e){if(e.name!=="AbortError"){status.textContent=e.message;days=[];draw()}}
         }
-        select.addEventListener("change",loadMetric);average.addEventListener("change",draw);loadMetric();
+        select.addEventListener("change",loadMetric);average.addEventListener("change",draw);
+        graph.addEventListener("keydown",event=>{
+          if(!days.length || !["ArrowLeft","ArrowRight","Home","End","Escape"].includes(event.key)) return;
+          event.preventDefault();
+          if(event.key==="Escape") {clearMetricSelection();return}
+          if(event.key==="Home") inspectMetricDay(0);
+          else if(event.key==="End") inspectMetricDay(days.length-1);
+          else inspectMetricDay(selected<0?0:Math.max(0,Math.min(days.length-1,selected+(event.key==="ArrowRight"?1:-1))));
+        });
+        graph.addEventListener("blur",clearMetricSelection);loadMetric();
       }
     </script>
   </body>
