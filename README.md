@@ -64,3 +64,7 @@ Google OAuth is used to authorize data access; it is distinct from controlling a
 - [Google Health API device compatibility](https://developers.google.com/health/data-types/device-compatibility)
 - [Google Health API data access and authorization](https://developers.google.com/health/migration/data-access)
 - [Domain glossary](GLOSSARY.md)
+
+## Daily sleep duration
+
+After fetching the sample data, run `go run ./cmd/sleep-duration` to display daily sleep duration from `private/health-data.json`. Use `-input path/to/export.json` to read a different health-fetch export. The command sums the reported minutes asleep across all sessions, including naps, by each session's local end date. Dates without sleep sessions are shown as `no data`; they are not assumed to have zero sleep. The output contains personal health information.
