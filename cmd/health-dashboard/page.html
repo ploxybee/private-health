@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Sleep · Private Health</title>
+    <title>Private Health</title>
     <style>
       :root {
         font-family:
@@ -47,6 +47,7 @@
         padding: 1.25rem;
         box-shadow: 0 8px 30px #2145380a;
       }
+      .metric-card { margin-top: 1.5rem; }
       .toolbar {
         display: flex;
         flex-wrap: wrap;
@@ -245,7 +246,7 @@
     <main>
       <header>
         <div class="eyebrow">Private Health</div>
-        <h1>Sleep duration</h1>
+        <h1>Health dashboard</h1>
         <p>
           Your daily time asleep, including naps. Each session belongs to the
           local date it ended.
@@ -323,6 +324,15 @@
             </table>
           </div>
         </details>
+      </section>
+      <section class="card metric-card" data-metric="steps" data-unit="steps" aria-labelledby="steps-heading">
+        <h2 id="steps-heading">Daily steps</h2><div class="metric-content"></div>
+      </section>
+      <section class="card metric-card" data-metric="resting-heart-rate" data-unit="bpm" aria-labelledby="rhr-heading">
+        <h2 id="rhr-heading">Daily resting heart rate</h2><div class="metric-content"></div>
+      </section>
+      <section class="card metric-card" data-metric="heart-rate-variability" data-unit="ms" aria-labelledby="hrv-heading">
+        <h2 id="hrv-heading">Daily heart rate variability</h2><div class="metric-content"></div>
       </section>
     </main>
     <script>
@@ -667,6 +677,35 @@
       });
       chart.addEventListener("blur", clearSelection);
       load(new URLSearchParams({ range: range.value }));
+    </script>
+    <script>
+      for (const card of document.querySelectorAll(".metric-card")) {
+        const metric = card.dataset.metric, unit = card.dataset.unit;
+        const content = card.querySelector(".metric-content");
+        content.innerHTML = `<div class="controls"><label>Period <select><option value="30d">30 days</option><option value="90d">90 days</option><option value="1y">1 year</option><option value="all">All history</option></select></label><label><input type="checkbox"> 7-day average</label></div><p class="metric-status" role="status"></p><svg viewBox="0 0 900 250" role="img" aria-label="Daily values; detailed table follows"></svg><details><summary>View daily values</summary><div class="scroll"><table><thead><tr><th>Date</th><th>Value</th><th>7-day average</th></tr></thead><tbody></tbody></table></div></details>`;
+        const select=content.querySelector("select"), average=content.querySelector("input"), status=content.querySelector(".metric-status"), graph=content.querySelector("svg"), tbody=content.querySelector("tbody");
+        let days=[], controller;
+        const format = v => v === null ? "No data" : new Intl.NumberFormat(undefined,{maximumFractionDigits:1}).format(v) + " " + unit;
+        function draw() {
+          graph.replaceChildren(); tbody.replaceChildren();
+          const max=Math.max(1,...days.flatMap(d=>[d.value??0,average.checked?(d.average??0):0]));
+          const x=i=>40+(i+0.5)*840/days.length, y=v=>200-v/max*175;
+          const axis=svg("line",{x1:40,x2:880,y1:200,y2:200,class:"grid"});graph.append(axis);
+          let points=[];
+          days.forEach((d,i)=>{
+            const row=document.createElement("tr"); for (const text of [d.date+(d.in_progress?" · in progress":""),format(d.value),format(d.average)]) {const cell=document.createElement("td");cell.textContent=text;row.append(cell)} tbody.append(row);
+            if(d.value!==null){const height=Math.max(1,200-y(d.value)); const bar=svg("rect",{x:x(i)-Math.max(0.5,420/days.length-1),y:200-height,width:Math.max(1,840/days.length-2),height,class:d.in_progress?"bar today":"bar"});const title=svg("title",{});title.textContent=d.date+" · "+format(d.value)+(d.in_progress?" · in progress":"");bar.append(title);graph.append(bar)}
+            if(average.checked && d.average!==null) points.push(`${x(i)},${y(d.average)}`); else {if(points.length>1)graph.append(svg("polyline",{points:points.join(" "),class:"average"}));points=[]}
+          });
+          if(points.length>1)graph.append(svg("polyline",{points:points.join(" "),class:"average"}));
+          if(days.length){for(const [idx,anchor] of [[0,"start"],[days.length-1,"end"]]){const text=svg("text",{x:x(idx),y:225,"text-anchor":anchor,class:"axis"});text.textContent=days[idx].date;graph.append(text)}}
+        }
+        async function loadMetric(){
+          controller?.abort();controller=new AbortController();status.textContent="Loading…";
+          try {const response=await fetch(`/api/${metric}?range=${select.value}`,{cache:"no-store",signal:controller.signal});if(!response.ok)throw Error("Unable to load history.");days=await response.json();status.textContent=days.some(d=>d.value!==null)?"Missing days are gaps; today is in progress.":"No records for this period.";draw()}catch(e){if(e.name!=="AbortError")status.textContent=e.message}
+        }
+        select.addEventListener("change",loadMetric);average.addEventListener("change",draw);loadMetric();
+      }
     </script>
   </body>
 </html>

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -77,5 +78,45 @@ func TestFetchRetriesUnavailable(t *testing.T) {
 	_, err := fetch(context.Background(), client, "https://example.test", queries[1], "2026-11-20", "2026-12-20")
 	if err != nil || calls != 2 {
 		t.Fatalf("expected a successful retry, calls=%d err=%v", calls, err)
+	}
+}
+
+func TestDailyStepsRollupPaginates(t *testing.T) {
+	calls := 0
+	client := mockClient(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Method != http.MethodPost || r.URL.Path != "/users/me/dataTypes/steps/dataPoints:dailyRollUp" {
+			t.Errorf("wrong request: %s %s", r.Method, r.URL.Path)
+		}
+		var body struct {
+			Range struct {
+				Start struct {
+					Date struct{ Year, Month, Day int }
+				}
+				End struct {
+					Date struct{ Year, Month, Day int }
+				}
+			}
+			WindowSizeDays int
+			PageToken      string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Range.Start.Date.Day != 1 || body.Range.End.Date.Day != 11 || body.WindowSizeDays != 1 {
+			t.Errorf("wrong range: %+v", body)
+		}
+		if calls == 1 {
+			fmt.Fprint(w, `{"rollupDataPoints":[],"nextPageToken":"next"}`)
+			return
+		}
+		if body.PageToken != "next" {
+			t.Error("missing page token")
+		}
+		fmt.Fprint(w, `{"rollupDataPoints":[]}`)
+	})
+	pages, err := fetchDailySteps(context.Background(), client, "https://example.test", "2026-01-01", "2026-01-11")
+	if err != nil || len(pages) != 2 || calls != 2 {
+		t.Fatalf("pages=%d calls=%d err=%v", len(pages), calls, err)
 	}
 }

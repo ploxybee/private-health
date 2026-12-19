@@ -2,7 +2,7 @@
 
 A personal health hub for collecting and exploring health and environmental data. The first version will import data from a Fitbit Air through the Google Health API and present historical charts and simple trends in a private web interface.
 
-The local dashboard currently imports the existing sample and displays daily sleep duration. The remaining metrics and Google Health synchronization are planned.
+The local dashboard displays sleep, steps, resting heart rate, and heart rate variability from locally imported data. Google Health synchronization is planned.
 
 ## First version
 
@@ -95,4 +95,14 @@ After creating the local certificate and fetching the sample as described above,
 
 On first start, the application imports sleep sessions from `private/health-data.json` into `private/health.db`. It imports the sample only once; later starts use the database even if the sample is unavailable. Both files contain personal health information and are excluded from Git. The chart includes naps by each session's local end date, uses green for at least 7 hours, yellow for more than 6 but less than 7 hours, and red for 6 hours or less, marks incomplete days and today, and offers date ranges and an optional seven-day average. Hover over the chart to see each day's reading, or focus it and use the arrow keys. Select Custom dates to choose an inclusive start and end date (up to 100 years). No Google connection is needed to view imported data.
 
-Use `go run ./cmd/health-dashboard -h` to configure the database, sample, certificate, key, or HTTPS port. Keep custom paths private and out of version control. The dashboard currently shows sleep only; the other metrics and automatic sync belong to the broader project.
+Use `go run ./cmd/health-dashboard -h` to configure the database, sample, certificate, key, or HTTPS port. Keep custom paths private and out of version control. Automatic sync belongs to the broader project.
+
+### Daily step totals
+
+The existing sample contains overlapping step intervals. Fetch Google's reconciled daily totals for the same dates with the one-time browser authorization flow:
+
+```sh
+go run ./cmd/health-fetch -daily-steps-from private/health-data.json -output private/step-rollups.json
+```
+
+Restart the dashboard to import the rollups. Keep both sample files private. The dashboard imports heart metrics from the original sample, preserves previously imported sleep, and works offline after import. If the step rollups are not yet available, the other charts remain usable. The one-time fetch does not provide automatic sync; that remains planned.

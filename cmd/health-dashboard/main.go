@@ -103,14 +103,15 @@ func run(dbPath, input, cert, key, port string) error {
 
 func initialize(db *sql.DB, path string) error {
 	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS app_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS sleep_sessions (source_id TEXT PRIMARY KEY, end_time TEXT NOT NULL, end_offset TEXT NOT NULL, local_date TEXT NOT NULL, minutes_asleep INTEGER, source_json TEXT NOT NULL);`)
+ CREATE TABLE IF NOT EXISTS sleep_sessions (source_id TEXT PRIMARY KEY, end_time TEXT NOT NULL, end_offset TEXT NOT NULL, local_date TEXT NOT NULL, minutes_asleep INTEGER, source_json TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS daily_metrics (metric TEXT NOT NULL, local_date TEXT NOT NULL, value REAL NOT NULL, PRIMARY KEY(metric,local_date));`)
 	if err != nil {
 		return fmt.Errorf("initialize database: %w", err)
 	}
 	var imported string
 	err = db.QueryRow(`SELECT value FROM app_metadata WHERE key = 'sample_imported'`).Scan(&imported)
 	if err == nil {
-		return nil
+		return importMetrics(db, path)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -174,7 +175,10 @@ func initialize(db *sql.DB, path string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return importMetrics(db, path)
 }
 
 func (a application) handler() http.Handler {
@@ -189,6 +193,10 @@ func (a application) handler() http.Handler {
 		dashboard.Execute(w, nil)
 	})
 	mux.HandleFunc("GET /api/sleep", a.sleep)
+	for _, metric := range []string{"steps", "resting-heart-rate", "heart-rate-variability"} {
+		m := metric
+		mux.HandleFunc("GET /api/"+m, func(w http.ResponseWriter, r *http.Request) { a.metric(w, r, m) })
+	}
 	return mux
 }
 

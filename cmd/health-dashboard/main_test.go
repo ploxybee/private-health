@@ -213,3 +213,99 @@ func TestCustomDateRange(t *testing.T) {
 		}
 	}
 }
+
+func TestOtherMetricsImportAndOfflineRestart(t *testing.T) {
+	dir := t.TempDir()
+	samplePath := filepath.Join(dir, "sample.json")
+	dbPath := filepath.Join(dir, "health.db")
+	content := strings.Replace(fixture, `"records":{"sleep"`, `"records":{"daily-resting-heart-rate":[{"dataPoints":[{"dailyRestingHeartRate":{"date":{"year":2026,"month":1,"day":2},"beatsPerMinute":"58"}}]}],"daily-heart-rate-variability":[{"dataPoints":[{"dailyHeartRateVariability":{"date":{"year":2026,"month":1,"day":2},"averageHeartRateVariabilityMilliseconds":42.5}}]}],"sleep"`, 1)
+	if err := os.WriteFile(samplePath, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rollup := `{"records":{"daily-steps":[{"rollupDataPoints":[{"civilStartTime":{"date":{"year":2026,"month":1,"day":2}},"steps":{"countSum":"0"}},{"civilStartTime":{"date":{"year":2026,"month":1,"day":3}}}]}]}}`
+	if err := os.WriteFile(filepath.Join(dir, "step-rollups.json"), []byte(rollup), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, h := openApp(t, dbPath, samplePath)
+	for _, tc := range []struct {
+		metric, date string
+		want         *float64
+	}{{"steps", "2026-01-02", floatp(0)}, {"steps", "2026-01-03", nil}, {"resting-heart-rate", "2026-01-02", floatp(58)}, {"heart-rate-variability", "2026-01-02", floatp(42.5)}} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/api/"+tc.metric+"?range=30d", nil))
+		if w.Code != 200 {
+			t.Fatalf("%s HTTP %d", tc.metric, w.Code)
+		}
+		var days []struct {
+			Date  string   `json:"date"`
+			Value *float64 `json:"value"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &days); err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, d := range days {
+			if d.Date == tc.date {
+				found = true
+				if (d.Value == nil) != (tc.want == nil) || (d.Value != nil && *d.Value != *tc.want) {
+					t.Errorf("%s %s value %v", tc.metric, tc.date, d.Value)
+				}
+			}
+		}
+		if !found {
+			t.Error("missing date", tc.date)
+		}
+	}
+	db.Close()
+	os.Remove(samplePath)
+	os.Remove(filepath.Join(dir, "step-rollups.json"))
+	db, h = openApp(t, dbPath, samplePath)
+	defer db.Close()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/steps?range=30d", nil))
+	if !strings.Contains(w.Body.String(), `"value":0`) {
+		t.Fatal("lost step zero across restart")
+	}
+}
+func floatp(v float64) *float64 { return &v }
+
+func TestMetricUpgradeAndRanges(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sample.json")
+	dbPath := filepath.Join(dir, "db")
+	if err := os.WriteFile(path, []byte(fixture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, _ := openApp(t, dbPath, path)
+	db.Close()
+	updated := strings.Replace(fixture, `"records":{"sleep"`, `"records":{"daily-resting-heart-rate":[{"dataPoints":[{"dailyRestingHeartRate":{"date":{"year":2026,"month":1,"day":1},"beatsPerMinute":"61"}}]}],"sleep"`, 1)
+	if err := os.WriteFile(path, []byte(updated), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, h := openApp(t, dbPath, path)
+	defer db.Close()
+	for _, metric := range []string{"steps", "resting-heart-rate", "heart-rate-variability"} {
+		for _, tc := range []struct {
+			period string
+			count  int
+		}{{"30d", 30}, {"90d", 90}, {"1y", 365}, {"all", 10}} {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest("GET", "/api/"+metric+"?range="+tc.period, nil))
+			if w.Code != 200 {
+				t.Fatalf("%s %s status %d", metric, tc.period, w.Code)
+			}
+			var days []json.RawMessage
+			if json.Unmarshal(w.Body.Bytes(), &days) != nil || len(days) != tc.count {
+				t.Errorf("%s %s count %d", metric, tc.period, len(days))
+			}
+		}
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/resting-heart-rate?range=all", nil))
+	if !strings.Contains(w.Body.String(), `"value":61`) {
+		t.Fatal("existing database did not import heart metric")
+	}
+	if d := findDay(t, requestDays(t, h, "all"), "2026-01-01"); d.Minutes == nil || *d.Minutes != 150 {
+		t.Fatal("sleep data changed during upgrade")
+	}
+}

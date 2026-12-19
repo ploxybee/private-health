@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -57,6 +58,7 @@ func run() error {
 	cert := flag.String("cert", "private/localhost.pem", "trusted localhost TLS certificate")
 	key := flag.String("key", "private/localhost-key.pem", "localhost TLS private key")
 	output := flag.String("output", "private/health-data.json", "output JSON path (must not exist)")
+	dailyFrom := flag.String("daily-steps-from", "", "fetch daily steps for the date range of an existing sample")
 	flag.Parse()
 	b, err := os.ReadFile(*credPath)
 	if err != nil {
@@ -94,13 +96,30 @@ func run() error {
 	end := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
 	start := end.AddDate(0, 0, -30)
 	out := result{GeneratedAt: now.UTC(), StartDate: start.Format("2006-01-02"), EndDateExclusive: end.Format("2006-01-02"), Records: make(map[string][]json.RawMessage)}
-	for _, q := range queries {
-		fmt.Fprintln(os.Stderr, "Fetching", q.name)
-		pages, err := fetch(ctx, client, "https://health.googleapis.com/v4", q, out.StartDate, out.EndDateExclusive)
+	if *dailyFrom != "" {
+		b, err := os.ReadFile(*dailyFrom)
 		if err != nil {
-			return fmt.Errorf("%s: %w", q.name, err)
+			return fmt.Errorf("read sample date range: %w", err)
 		}
-		out.Records[q.name] = pages
+		var existing result
+		if err := json.Unmarshal(b, &existing); err != nil {
+			return errors.New("invalid sample date range")
+		}
+		out.StartDate, out.EndDateExclusive = existing.StartDate, existing.EndDateExclusive
+		pages, err := fetchDailySteps(ctx, client, "https://health.googleapis.com/v4", out.StartDate, out.EndDateExclusive)
+		if err != nil {
+			return fmt.Errorf("daily steps: %w", err)
+		}
+		out.Records["daily-steps"] = pages
+	} else {
+		for _, q := range queries {
+			fmt.Fprintln(os.Stderr, "Fetching", q.name)
+			pages, err := fetch(ctx, client, "https://health.googleapis.com/v4", q, out.StartDate, out.EndDateExclusive)
+			if err != nil {
+				return fmt.Errorf("%s: %w", q.name, err)
+			}
+			out.Records[q.name] = pages
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(*output), 0700); err != nil {
 		return err
@@ -264,7 +283,15 @@ func fetch(ctx context.Context, client *http.Client, base string, q query, start
 // Retry transient service errors without logging response bodies or credentials.
 func getWithRetry(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
 	for attempt := 0; ; attempt++ {
-		resp, err := client.Do(req.Clone(ctx))
+		attemptReq := req.Clone(ctx)
+		if attempt > 0 && req.GetBody != nil {
+			var err error
+			attemptReq.Body, err = req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+		}
+		resp, err := client.Do(attemptReq)
 		if err != nil {
 			return nil, err
 		}
@@ -287,4 +314,85 @@ func getWithRetry(ctx context.Context, client *http.Client, req *http.Request) (
 		case <-timer.C:
 		}
 	}
+}
+
+// fetchDailySteps retrieves Google's reconciled daily totals, including true zeroes.
+func fetchDailySteps(ctx context.Context, client *http.Client, base, start, end string) ([]json.RawMessage, error) {
+	from, err := time.Parse("2006-01-02", start)
+	if err != nil {
+		return nil, errors.New("invalid start date")
+	}
+	until, err := time.Parse("2006-01-02", end)
+	if err != nil || !until.After(from) {
+		return nil, errors.New("invalid end date")
+	}
+	type civil struct {
+		Date struct {
+			Year  int `json:"year"`
+			Month int `json:"month"`
+			Day   int `json:"day"`
+		} `json:"date"`
+		Time struct{} `json:"time"`
+	}
+	makeCivil := func(t time.Time) civil {
+		var c civil
+		c.Date.Year, c.Date.Month, c.Date.Day = t.Year(), int(t.Month()), t.Day()
+		return c
+	}
+	var pages []json.RawMessage
+	for from.Before(until) {
+		next := from.AddDate(0, 0, 90)
+		if next.After(until) {
+			next = until
+		}
+		token := ""
+		seen := map[string]bool{}
+		for {
+			body, _ := json.Marshal(struct {
+				Range struct {
+					Start civil `json:"start"`
+					End   civil `json:"end"`
+				} `json:"range"`
+				Window    int    `json:"windowSizeDays"`
+				PageToken string `json:"pageToken,omitempty"`
+			}{Range: struct {
+				Start civil `json:"start"`
+				End   civil `json:"end"`
+			}{makeCivil(from), makeCivil(next)}, Window: 1, PageToken: token})
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/users/me/dataTypes/steps/dataPoints:dailyRollUp", bytes.NewReader(body))
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := getWithRetry(ctx, client, req)
+			if err != nil {
+				return nil, err
+			}
+			data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+			resp.Body.Close()
+			if err != nil {
+				return nil, err
+			}
+			if resp.StatusCode != http.StatusOK {
+				return nil, fmt.Errorf("Google Health returned HTTP %d", resp.StatusCode)
+			}
+			var page struct {
+				Next string `json:"nextPageToken"`
+			}
+			if json.Unmarshal(data, &page) != nil {
+				return nil, errors.New("invalid daily rollup response")
+			}
+			pages = append(pages, json.RawMessage(data))
+			if page.Next == "" {
+				break
+			}
+			if seen[page.Next] {
+				return nil, errors.New("API repeated a page token")
+			}
+			seen[page.Next] = true
+			token = page.Next
+		}
+		from = next
+	}
+	return pages, nil
 }
