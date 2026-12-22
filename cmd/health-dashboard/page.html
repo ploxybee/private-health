@@ -252,6 +252,15 @@
           local date it ended.
         </p>
       </header>
+      <section class="card" aria-labelledby="connection-heading">
+        <h2 id="connection-heading">Google Health connection</h2>
+        <p id="sync-status" role="status">Checking connection…</p>
+        <p>Testing-mode access can expire after seven days. Reconnect when prompted.</p>
+        <div class="controls">
+          <button type="button" id="connect-health">Connect or reconnect</button>
+          <button type="button" id="sync-health">Sync now</button>
+        </div>
+      </section>
       <section class="card" aria-labelledby="chart-heading">
         <div class="toolbar">
           <div>
@@ -335,6 +344,43 @@
         <h2 id="hrv-heading">Daily heart rate variability</h2><div class="metric-content"></div>
       </section>
     </main>
+    <script>
+      (() => {
+        const status = document.getElementById("sync-status");
+        const connect = document.getElementById("connect-health");
+        const sync = document.getElementById("sync-health");
+        let wasRunning = false;
+        async function refreshSyncStatus() {
+          try {
+            const response = await fetch("/api/sync", { cache: "no-store" });
+            if (!response.ok) throw Error("Cannot check connection.");
+            const data = await response.json();
+            const connection = data.connection === "connected" ? "Connected" : data.connection === "reconnect" ? "Authorization expired or revoked; reconnect to continue" : data.connection === "unavailable" ? "OAuth client credentials are unavailable; check setup" : "Not connected";
+            status.textContent = [connection, data.running ? "Sync in progress" : "", data.last_success ? `Last successful sync: ${new Date(data.last_success).toLocaleString()}` : "", data.backfill ? `History: ${data.backfill}` : "", data.error || ""].filter(Boolean).join(". ");
+            sync.disabled = data.running || data.connection !== "connected";
+            if (wasRunning && !data.running && typeof load === "function") load(new URLSearchParams({ range: document.getElementById("range").value }));
+            wasRunning = data.running;
+          } catch (error) { status.textContent = error.message; }
+        }
+        connect.addEventListener("click", async () => {
+          try {
+            const response = await fetch("/api/connect", { method: "POST" });
+            if (!response.ok) throw Error(await response.text());
+            const data = await response.json();
+            window.location.assign(data.url);
+          } catch (error) { status.textContent = error.message; }
+        });
+        sync.addEventListener("click", async () => {
+          try {
+            const response = await fetch("/api/sync", { method: "POST" });
+            if (!response.ok) throw Error(await response.text());
+            await refreshSyncStatus();
+          } catch (error) { status.textContent = error.message; }
+        });
+        refreshSyncStatus();
+        setInterval(refreshSyncStatus, 3000);
+      })();
+    </script>
     <script>
       const range = document.querySelector("#range");
       const toggle = document.querySelector("#avg");

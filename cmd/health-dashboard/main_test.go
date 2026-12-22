@@ -62,6 +62,34 @@ func findDay(t *testing.T, days []day, date string) day {
 	t.Fatalf("missing day %s", date)
 	return day{}
 }
+
+func TestDashboardStartsWithoutSample(t *testing.T) {
+	dir := t.TempDir()
+	db, h := openApp(t, filepath.Join(dir, "health.db"), filepath.Join(dir, "missing.json"))
+	defer db.Close()
+	if days := requestDays(t, h, "all"); len(days) != 1 || days[0].Minutes != nil {
+		t.Fatalf("empty dashboard: %+v", days)
+	}
+}
+
+func TestDashboardCanImportSampleAfterStartingEmpty(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sample.json")
+	dbPath := filepath.Join(dir, "health.db")
+	db, _ := openApp(t, dbPath, path)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(fixture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, h := openApp(t, dbPath, path)
+	defer db.Close()
+	d := findDay(t, requestDays(t, h, "all"), "2026-01-01")
+	if d.Minutes == nil || *d.Minutes != 150 {
+		t.Fatalf("sample was not imported after starting empty: %+v", d)
+	}
+}
 func TestSleepDashboardImportAndRestart(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sample.json")

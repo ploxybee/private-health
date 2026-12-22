@@ -1,0 +1,148 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"golang.org/x/oauth2"
+)
+
+const callbackURL = "https://localhost:8080/oauth/callback"
+const sleepScope = "https://www.googleapis.com/auth/googlehealth.sleep.readonly"
+
+type webCredentials struct {
+	Web struct {
+		ClientID     string   `json:"client_id"`
+		ClientSecret string   `json:"client_secret"`
+		RedirectURIs []string `json:"redirect_uris"`
+	} `json:"web"`
+}
+
+func loadCredentials(path string) (webCredentials, error) {
+	var c webCredentials
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return c, err
+	}
+	if err = json.Unmarshal(b, &c); err != nil {
+		return c, errors.New("invalid OAuth client file")
+	}
+	if c.Web.ClientID == "" || c.Web.ClientSecret == "" {
+		return c, errors.New("invalid OAuth web client")
+	}
+	for _, v := range c.Web.RedirectURIs {
+		if v == callbackURL {
+			return c, nil
+		}
+	}
+	return c, errors.New("OAuth client must include https://localhost:8080/oauth/callback")
+}
+func (s *sleepSync) connect(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		http.Error(w, "Invalid origin", http.StatusForbidden)
+		return
+	}
+	if s.config.clientID == "" || s.config.clientSecret == "" {
+		http.Error(w, "OAuth client credentials are unavailable; check the setup instructions", http.StatusServiceUnavailable)
+		return
+	}
+	if _, err := tls.LoadX509KeyPair(s.config.cert, s.config.key); err != nil {
+		http.Error(w, "Cannot load local HTTPS certificate", http.StatusServiceUnavailable)
+		return
+	}
+	stateBytes := make([]byte, 32)
+	if _, err := rand.Read(stateBytes); err != nil {
+		http.Error(w, "Cannot start authorization", 500)
+		return
+	}
+	state := base64.RawURLEncoding.EncodeToString(stateBytes)
+	verifier := oauth2.GenerateVerifier()
+	listener, err := net.Listen("tcp", "127.0.0.1:8080")
+	if err != nil {
+		http.Error(w, "Cannot start local authorization callback; is port 8080 already in use?", http.StatusConflict)
+		return
+	}
+	config := oauth2.Config{ClientID: s.config.clientID, ClientSecret: s.config.clientSecret, RedirectURL: callbackURL, Scopes: []string{sleepScope}, Endpoint: oauth2.Endpoint{AuthURL: s.config.authURL, TokenURL: s.config.tokenURL}}
+	server := &http.Server{ReadHeaderTimeout: 5 * time.Second}
+	server.Handler = s.callback(config, state, verifier, func() {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_ = server.Shutdown(ctx)
+		}()
+	})
+	go func() { _ = server.ServeTLS(listener, s.config.cert, s.config.key) }()
+	go func() { time.Sleep(10 * time.Minute); _ = server.Close() }()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]string{"url": config.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.ApprovalForce, oauth2.S256ChallengeOption(verifier))})
+}
+func (s *sleepSync) callback(config oauth2.Config, state, verifier string, done func()) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "localhost:8080" || r.Method != http.MethodGet || r.URL.Path != "/oauth/callback" || subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("state")), []byte(state)) != 1 {
+			http.Error(w, "Invalid authorization request", http.StatusBadRequest)
+			return
+		}
+		defer done()
+		if r.URL.Query().Get("error") != "" || r.URL.Query().Get("code") == "" {
+			http.Error(w, "Authorization failed. Return to the dashboard and try again.", http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if s.config.httpClient != nil {
+			ctx = context.WithValue(ctx, oauth2.HTTPClient, s.config.httpClient)
+		}
+		token, err := config.Exchange(ctx, r.URL.Query().Get("code"), oauth2.VerifierOption(verifier))
+		if err != nil || token.RefreshToken == "" {
+			http.Error(w, "Authorization did not provide a refresh token. Return to the dashboard and try again.", http.StatusBadRequest)
+			return
+		}
+		client := config.Client(ctx, token)
+		client.Timeout = 30 * time.Second
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, s.config.apiBase+"/users/me/identity", nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			http.Error(w, "Could not verify Google Health. Return to the dashboard and try again.", http.StatusBadGateway)
+			return
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			http.Error(w, "Could not verify the linked Google Health account. Return to the dashboard and try again.", http.StatusBadGateway)
+			return
+		}
+		if err = saveRefreshToken(s.config.tokenPath, token.RefreshToken); err != nil {
+			http.Error(w, "Could not save authorization", http.StatusInternalServerError)
+			return
+		}
+		s.mu.Lock()
+		s.reconnect = false
+		s.mu.Unlock()
+		fmt.Fprintln(w, "Google Health connected. Return to the dashboard to see sync status.")
+		s.begin()
+	})
+}
+
+func sameOrigin(r *http.Request) bool {
+	// Browser form submissions from other origins must not initiate local actions.
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" && !strings.EqualFold(origin, "https://"+r.Host) {
+		return false
+	}
+	return true
+}

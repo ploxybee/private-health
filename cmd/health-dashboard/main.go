@@ -44,8 +44,9 @@ type sleepSession struct {
 }
 
 type application struct {
-	db  *sql.DB
-	now func() time.Time
+	db   *sql.DB
+	now  func() time.Time
+	sync *sleepSync
 }
 
 type day struct {
@@ -62,13 +63,15 @@ func main() {
 	cert := flag.String("cert", "private/localhost.pem", "trusted localhost TLS certificate")
 	key := flag.String("key", "private/localhost-key.pem", "localhost TLS private key")
 	addr := flag.String("port", "8443", "localhost HTTPS port")
+	credentials := flag.String("credentials", "private/client_secret.json", "Google OAuth web client JSON")
+	token := flag.String("token", "private/refresh-token.json", "private refresh token path")
 	flag.Parse()
-	if err := run(*dbPath, *input, *cert, *key, *addr); err != nil {
+	if err := run(*dbPath, *input, *cert, *key, *addr, *credentials, *token); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(dbPath, input, cert, key, port string) error {
+func run(dbPath, input, cert, key, port, credentialsPath, tokenPath string) error {
 	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
 		return errors.New("port must be a valid numeric port")
 	}
@@ -90,15 +93,34 @@ func run(dbPath, input, cert, key, port string) error {
 	if err = initialize(db, input); err != nil {
 		return err
 	}
-	app := application{db: db, now: time.Now}
+	config := syncConfig{tokenPath: tokenPath, apiBase: "https://health.googleapis.com/v4", authURL: "https://accounts.google.com/o/oauth2/v2/auth", tokenURL: "https://oauth2.googleapis.com/token", cert: cert, key: key}
+	if credentials, err := loadCredentials(credentialsPath); err == nil {
+		config.clientID, config.clientSecret = credentials.Web.ClientID, credentials.Web.ClientSecret
+	}
+	syncer := newSleepSync(db, config)
+	app := application{db: db, now: time.Now, sync: syncer}
+	if _, err := syncer.readToken(); err == nil && config.clientID != "" {
+		syncer.begin()
+	}
 	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
-	server := http.Server{Handler: app.handler(), ReadHeaderTimeout: 5 * time.Second}
+	server := http.Server{Handler: localhostHandler(app.handler()), ReadHeaderTimeout: 5 * time.Second}
 	log.Printf("Health dashboard listening at https://localhost:%s", port)
 	return server.ServeTLS(listener, cert, key)
+}
+
+func localhostHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.Host)
+		if err != nil || (host != "localhost" && host != "127.0.0.1") {
+			http.Error(w, "Invalid host", http.StatusBadRequest)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func initialize(db *sql.DB, path string) error {
@@ -117,6 +139,9 @@ func initialize(db *sql.DB, path string) error {
 		return err
 	}
 	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return importMetrics(db, path)
+	}
 	if err != nil {
 		return fmt.Errorf("open sample: %w", err)
 	}
@@ -142,12 +167,17 @@ func initialize(db *sql.DB, path string) error {
 		return err
 	}
 	defer tx.Rollback()
+	seen := make(map[string]bool)
 	for i, raw := range pages {
 		var page sleepPage
 		if err = json.Unmarshal(raw, &page); err != nil {
 			return fmt.Errorf("invalid sleep page %d", i+1)
 		}
 		for j, point := range page.DataPoints {
+			if seen[point.Name] {
+				return fmt.Errorf("duplicate sleep session on page %d", i+1)
+			}
+			seen[point.Name] = true
 			var s sleepSession
 			if point.Name == "" || json.Unmarshal(point.Sleep, &s) != nil {
 				return fmt.Errorf("invalid sleep session %d on page %d", j+1, i+1)
@@ -165,7 +195,7 @@ func initialize(db *sql.DB, path string) error {
 			if n, e := strconv.ParseInt(s.Summary.MinutesAsleep, 10, 64); e == nil && n >= 0 {
 				minutes = n
 			}
-			if _, err = tx.Exec(`INSERT INTO sleep_sessions(source_id,end_time,end_offset,local_date,minutes_asleep,source_json) VALUES(?,?,?,?,?,?)`, point.Name, s.Interval.EndTime, s.Interval.EndUTCOffset, date, minutes, string(point.Sleep)); err != nil {
+			if _, err = tx.Exec(`INSERT INTO sleep_sessions(source_id,end_time,end_offset,local_date,minutes_asleep,source_json) VALUES(?,?,?,?,?,?) ON CONFLICT(source_id) DO NOTHING`, point.Name, s.Interval.EndTime, s.Interval.EndUTCOffset, date, minutes, string(point.Sleep)); err != nil {
 				return fmt.Errorf("save sleep session %d on page %d: %w", j+1, i+1, err)
 			}
 		}
@@ -193,6 +223,11 @@ func (a application) handler() http.Handler {
 		dashboard.Execute(w, nil)
 	})
 	mux.HandleFunc("GET /api/sleep", a.sleep)
+	if a.sync != nil {
+		mux.HandleFunc("GET /api/sync", a.sync.status)
+		mux.HandleFunc("POST /api/sync", a.sync.start)
+		mux.HandleFunc("POST /api/connect", a.sync.connect)
+	}
 	for _, metric := range []string{"steps", "resting-heart-rate", "heart-rate-variability"} {
 		m := metric
 		mux.HandleFunc("GET /api/"+m, func(w http.ResponseWriter, r *http.Request) { a.metric(w, r, m) })
@@ -225,16 +260,19 @@ func (a application) sleep(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "all":
-		var date string
+		var date sql.NullString
 		if err := a.db.QueryRow(`SELECT MIN(d) FROM (SELECT value AS d FROM app_metadata WHERE key='sample_start' UNION ALL SELECT local_date AS d FROM sleep_sessions)`).Scan(&date); err != nil {
 			http.Error(w, "Cannot load sleep history", 500)
 			return
 		}
 		var err error
-		start, err = time.Parse(dateLayout, date)
-		if err != nil {
-			http.Error(w, "Cannot load sleep history", 500)
-			return
+		start = today
+		if date.Valid {
+			start, err = time.Parse(dateLayout, date.String)
+			if err != nil {
+				http.Error(w, "Cannot load sleep history", 500)
+				return
+			}
 		}
 		if start.After(today) {
 			start = today
