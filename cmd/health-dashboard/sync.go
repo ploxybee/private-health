@@ -127,7 +127,14 @@ func (s *sleepSync) begin() bool {
 	return true
 }
 func (s *sleepSync) run() {
-	err := s.doSync(context.Background())
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		err = s.doSync(context.Background())
+		if !errors.Is(err, context.DeadlineExceeded) || attempt == 2 {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * time.Second)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.running = false
@@ -180,7 +187,7 @@ func (s *sleepSync) doSync(ctx context.Context) error {
 			return err
 		}
 	}
-	_, err = s.db.Exec(`INSERT INTO app_metadata(key,value) VALUES('sleep_last_sync',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, time.Now().UTC().Format(time.RFC3339))
+	_, err = s.db.Exec(`INSERT INTO app_metadata(key,value) VALUES('sleep_last_sync',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }
 func (s *sleepSync) fetchSleep(ctx context.Context, client *http.Client, filter string, backfill bool) error {

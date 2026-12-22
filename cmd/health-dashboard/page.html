@@ -350,6 +350,7 @@
         const connect = document.getElementById("connect-health");
         const sync = document.getElementById("sync-health");
         let wasRunning = false;
+        let lastSuccess = null;
         async function refreshSyncStatus() {
           try {
             const response = await fetch("/api/sync", { cache: "no-store" });
@@ -358,8 +359,9 @@
             const connection = data.connection === "connected" ? "Connected" : data.connection === "reconnect" ? "Authorization expired or revoked; reconnect to continue" : data.connection === "unavailable" ? "OAuth client credentials are unavailable; check setup" : "Not connected";
             status.textContent = [connection, data.running ? "Sync in progress" : "", data.last_success ? `Last successful sync: ${new Date(data.last_success).toLocaleString()}` : "", data.backfill ? `History: ${data.backfill}` : "", data.error || ""].filter(Boolean).join(". ");
             sync.disabled = data.running || data.connection !== "connected";
-            if (wasRunning && !data.running && typeof load === "function") load(new URLSearchParams({ range: document.getElementById("range").value }));
+            if (((wasRunning && !data.running) || (lastSuccess !== null && lastSuccess !== data.last_success)) && window.refreshSleepChart) window.refreshSleepChart();
             wasRunning = data.running;
+            lastSuccess = data.last_success;
           } catch (error) { status.textContent = error.message; }
         }
         connect.addEventListener("click", async () => {
@@ -374,6 +376,7 @@
           try {
             const response = await fetch("/api/sync", { method: "POST" });
             if (!response.ok) throw Error(await response.text());
+            wasRunning = true;
             await refreshSyncStatus();
           } catch (error) { status.textContent = error.message; }
         });
@@ -399,7 +402,8 @@
         nearGoalMinutes = 6 * 60;
       let values = [],
         selected = -1,
-        request;
+        request,
+        lastSleepParams;
 
       function duration(n) {
         const rounded = Math.round(n);
@@ -649,6 +653,7 @@
                 : "Unable to load sleep history.",
             );
           values = await response.json();
+          lastSleepParams = new URLSearchParams(params);
           status.textContent = values.some(
             (d) => d.minutes !== null || d.incomplete,
           )
@@ -663,6 +668,7 @@
           clearSelection();
         }
       }
+      window.refreshSleepChart = () => { if (lastSleepParams) load(new URLSearchParams(lastSleepParams)); };
       range.addEventListener("change", () => {
         form.hidden = range.value !== "custom";
         if (range.value === "custom") {
