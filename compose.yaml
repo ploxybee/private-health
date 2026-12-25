@@ -1,0 +1,19 @@
+services:
+  dashboard:
+    build: .
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Singapore
+    ports:
+      - "127.0.0.1:18443:8080"
+    volumes:
+      - ${HEALTH_DATA_DIR:?Set HEALTH_DATA_DIR}:/data
+    command:
+      - -listen=0.0.0.0
+      - -port=8080
+      - -hosted-url=${HEALTH_HOSTED_URL:?Set HEALTH_HOSTED_URL}
+      - -db=/data/health.db
+      - -sample=/data/health-data.json
+      - -credentials=/data/client_secret.json
+      - -token=/data/refresh-token.json
+      - -log-dir=/data/log

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -33,7 +34,11 @@ type webCredentials struct {
 	} `json:"web"`
 }
 
-func loadCredentials(path string) (webCredentials, error) {
+func loadCredentials(path string, redirects ...string) (webCredentials, error) {
+	redirect := callbackURL
+	if len(redirects) > 0 {
+		redirect = redirects[0]
+	}
 	var c webCredentials
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -46,11 +51,11 @@ func loadCredentials(path string) (webCredentials, error) {
 		return c, errors.New("invalid OAuth web client")
 	}
 	for _, v := range c.Web.RedirectURIs {
-		if v == callbackURL {
+		if v == redirect {
 			return c, nil
 		}
 	}
-	return c, errors.New("OAuth client must include https://localhost:8080/oauth/callback")
+	return c, errors.New("OAuth client must include the configured callback URL")
 }
 
 func (s *sleepSync) connect(w http.ResponseWriter, r *http.Request) {
@@ -62,9 +67,11 @@ func (s *sleepSync) connect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "OAuth client credentials are unavailable; check the setup instructions", http.StatusServiceUnavailable)
 		return
 	}
-	if _, err := tls.LoadX509KeyPair(s.config.cert, s.config.key); err != nil {
-		http.Error(w, "Cannot load local HTTPS certificate", http.StatusServiceUnavailable)
-		return
+	if s.config.hostedURL == "" {
+		if _, err := tls.LoadX509KeyPair(s.config.cert, s.config.key); err != nil {
+			http.Error(w, "Cannot load local HTTPS certificate", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	stateBytes := make([]byte, 32)
 	if _, err := rand.Read(stateBytes); err != nil {
@@ -73,29 +80,49 @@ func (s *sleepSync) connect(w http.ResponseWriter, r *http.Request) {
 	}
 	state := base64.RawURLEncoding.EncodeToString(stateBytes)
 	verifier := oauth2.GenerateVerifier()
-	listener, err := net.Listen("tcp", "127.0.0.1:8080")
-	if err != nil {
-		http.Error(w, "Cannot start local authorization callback; is port 8080 already in use?", http.StatusConflict)
-		return
+	redirect := callbackURL
+	if s.config.hostedURL != "" {
+		redirect = s.config.hostedURL + "/oauth/callback"
 	}
-	config := oauth2.Config{ClientID: s.config.clientID, ClientSecret: s.config.clientSecret, RedirectURL: callbackURL, Scopes: []string{sleepScope, activityScope, healthMetricsScope}, Endpoint: oauth2.Endpoint{AuthURL: s.config.authURL, TokenURL: s.config.tokenURL}}
-	server := &http.Server{ReadHeaderTimeout: 5 * time.Second}
-	server.Handler = logging.Handler(s.callback(config, state, verifier, func() {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			defer cancel()
-			_ = server.Shutdown(ctx)
-		}()
-	}), true)
-	go func() { _ = server.ServeTLS(listener, s.config.cert, s.config.key) }()
-	go func() { time.Sleep(10 * time.Minute); _ = server.Close() }()
+	config := oauth2.Config{ClientID: s.config.clientID, ClientSecret: s.config.clientSecret, RedirectURL: redirect, Scopes: []string{sleepScope, activityScope, healthMetricsScope}, Endpoint: oauth2.Endpoint{AuthURL: s.config.authURL, TokenURL: s.config.tokenURL}}
+	if s.config.hostedURL != "" {
+		s.mu.Lock()
+		s.callbackHandler = s.callback(config, state, verifier, func() {
+			s.mu.Lock()
+			if s.callbackState == state {
+				s.callbackHandler = nil
+				s.callbackState = ""
+			}
+			s.mu.Unlock()
+		})
+		s.callbackState = state
+		s.callbackExpires = time.Now().Add(10 * time.Minute)
+		s.mu.Unlock()
+	} else {
+		listener, err := net.Listen("tcp", "127.0.0.1:8080")
+		if err != nil {
+			http.Error(w, "Cannot start local authorization callback; is port 8080 already in use?", http.StatusConflict)
+			return
+		}
+		server := &http.Server{ReadHeaderTimeout: 5 * time.Second}
+		server.Handler = logging.Handler(s.callback(config, state, verifier, func() {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				_ = server.Shutdown(ctx)
+			}()
+		}), true)
+		go func() { _ = server.ServeTLS(listener, s.config.cert, s.config.key) }()
+		go func() { time.Sleep(10 * time.Minute); _ = server.Close() }()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]string{"url": config.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.ApprovalForce, oauth2.S256ChallengeOption(verifier), oauth2.SetAuthURLParam("include_granted_scopes", "true"))})
 }
 func (s *sleepSync) callback(config oauth2.Config, state, verifier string, done func()) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != "localhost:8080" || r.Method != http.MethodGet || r.URL.Path != "/oauth/callback" || subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("state")), []byte(state)) != 1 {
+		expected, _ := url.Parse(config.RedirectURL)
+		if expected == nil || r.Host != expected.Host || r.Method != http.MethodGet || r.URL.Path != "/oauth/callback" || subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("state")), []byte(state)) != 1 {
 			http.Error(w, "Invalid authorization request", http.StatusBadRequest)
 			return
 		}
@@ -172,4 +199,15 @@ func sameOrigin(r *http.Request) bool {
 		return false
 	}
 	return true
+}
+
+func (s *sleepSync) hostedCallback(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	h, expires := s.callbackHandler, s.callbackExpires
+	s.mu.Unlock()
+	if h == nil || time.Now().After(expires) {
+		http.Error(w, "Authorization expired. Return to the dashboard and try again.", http.StatusBadRequest)
+		return
+	}
+	h.ServeHTTP(w, r)
 }

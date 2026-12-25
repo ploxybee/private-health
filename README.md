@@ -122,3 +122,58 @@ go run ./cmd/health-fetch -daily-steps-from private/health-data.json -output pri
 ```
 
 Restart the dashboard to import the rollups. Keep both sample files private. The dashboard imports heart metrics from the original sample, preserves previously imported sleep, and works offline after import. If the step rollups are not yet available, the other charts remain usable. Once authorized, the dashboard synchronizes the metrics independently of this one-time fetch.
+
+## Hosting on Hermes
+
+The hosted dashboard runs in Docker Compose with an Asia/Singapore time zone.
+Only the host's loopback port 18443 is published; Tailscale Serve supplies HTTPS
+and limits access to the tailnet. The HTTPS origin is configured explicitly;
+the OAuth client must include that origin followed by `/oauth/callback` as an
+exact authorized redirect URI, and the downloaded client JSON must be updated.
+Tailscale HTTPS publishes the machine and tailnet DNS names in certificate
+transparency logs. Google Testing-mode authorizations may need reconnecting
+weekly. Keep both the server and client devices connected to Tailscale.
+
+The server checkout is `/home/hermes/private-health`; persistent private files
+are in `/home/hermes/private-health-data`, outside Git. Set up that directory
+with mode 0700 and its `deploy.env` file with mode 0600, owned by the account
+that runs deployments. Its contents are:
+
+```sh
+HEALTH_DATA_DIR=/home/hermes/private-health-data
+HEALTH_HOSTED_URL=https://YOUR-TAILSCALE-HOSTNAME.ts.net
+```
+
+Place `health.db`, `client_secret.json`, and `refresh-token.json` in that
+folder with owner-only permissions. Optional initial import files are
+`health-data.json` and `step-rollups.json`. The container runs as UID 1000 and
+must have access to this directory. Keep OAuth credentials, the database, logs,
+and backups private. The Hermes user needs Docker access to run deployments;
+Docker access gives root-equivalent control of the host.
+
+From a clean `main` checkout, commit and push changes first. Run `make deploy`
+from your laptop; on Hermes run `make deploy-server`. Both fetch and fast-forward
+`main`, build the image, back up the current database, and restart the service.
+The server checkout must be clean. Override `HERMES_SSH`, `HERMES_SSH_KEY`, or
+`HERMES_CHECKOUT` on the local make command if needed. Docker access and GitHub
+read access must be configured for the Hermes account. Check `docker compose ps`
+and the files in `/home/hermes/private-health-data/log` when debugging.
+
+Run `make backup` on Hermes to make a SQLite-consistent, integrity-checked daily
+snapshot under `private-health-data/backups`. Install the supplied daily scheduler as the Hermes user:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp deploy/systemd/private-health-backup.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now private-health-backup.timer
+```
+
+The latest seven dated snapshots are retained. To
+restore, stop the dashboard with `docker compose down`, preserve the current
+`health.db` and any SQLite sidecar files, copy the desired backup to `health.db`
+with owner-only permissions, then run `docker compose up -d`. Verify the data
+in the dashboard. These backups are on the same server and cannot recover from
+loss of that server; copy them securely to another device until off-server
+backups are configured. Do not copy a live SQLite database without the SQLite
+backup command.

@@ -55,18 +55,21 @@ func doRequestWithRetry(ctx context.Context, client *http.Client, req *http.Requ
 
 type syncConfig struct {
 	tokenPath, apiBase, tokenURL, clientID, clientSecret string
-	authURL, cert, key                                   string
+	authURL, cert, key, hostedURL                        string
 	httpClient                                           *http.Client
 	now                                                  func() time.Time
 }
 type sleepSync struct {
-	db             *sql.DB
-	config         syncConfig
-	mu             sync.Mutex
-	running        bool
-	failure        string
-	reconnect      bool
-	metricFailures map[string]string
+	db              *sql.DB
+	config          syncConfig
+	mu              sync.Mutex
+	running         bool
+	failure         string
+	reconnect       bool
+	metricFailures  map[string]string
+	callbackHandler http.Handler
+	callbackExpires time.Time
+	callbackState   string
 }
 
 func newSleepSync(db *sql.DB, config syncConfig) *sleepSync {

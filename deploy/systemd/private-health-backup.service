@@ -1,0 +1,6 @@
+[Unit]
+Description=Back up the personal health database
+
+[Service]
+Type=oneshot
+ExecStart=/home/hermes/private-health/deploy/backup.sh

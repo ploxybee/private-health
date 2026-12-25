@@ -13,9 +13,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ploxybee/private-health/internal/logging"
@@ -68,10 +70,12 @@ func main() {
 	credentials := flag.String("credentials", "private/client_secret.json", "Google OAuth web client JSON")
 	token := flag.String("token", "private/refresh-token.json", "private refresh token path")
 	logDir := flag.String("log-dir", "log", "directory for application logs")
+	hostedURL := flag.String("hosted-url", "", "public HTTPS origin for a private reverse proxy")
+	listen := flag.String("listen", "127.0.0.1", "interface to bind")
 	flag.Parse()
 	closeLogs := logging.Setup(*logDir)
 	http.DefaultTransport = logging.Transport{Base: http.DefaultTransport}
-	if err := run(*dbPath, *input, *cert, *key, *addr, *credentials, *token); err != nil {
+	if err := runWithHosting(*dbPath, *input, *cert, *key, *addr, *credentials, *token, *hostedURL, *listen); err != nil {
 		slog.Error("dashboard stopped", "reason", "startup or server error")
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		closeLogs()
@@ -81,6 +85,16 @@ func main() {
 }
 
 func run(dbPath, input, cert, key, port, credentialsPath, tokenPath string) error {
+	return runWithHosting(dbPath, input, cert, key, port, credentialsPath, tokenPath, "", "127.0.0.1")
+}
+func runWithHosting(dbPath, input, cert, key, port, credentialsPath, tokenPath, hostedURL, listen string) error {
+	if hostedURL != "" {
+		u, err := url.Parse(hostedURL)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("hosted-url must be an HTTPS origin")
+		}
+	}
+
 	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
 		return errors.New("port must be a valid numeric port")
 	}
@@ -102,8 +116,12 @@ func run(dbPath, input, cert, key, port, credentialsPath, tokenPath string) erro
 	if err = initialize(db, input); err != nil {
 		return err
 	}
-	config := syncConfig{tokenPath: tokenPath, apiBase: "https://health.googleapis.com/v4", authURL: "https://accounts.google.com/o/oauth2/v2/auth", tokenURL: "https://oauth2.googleapis.com/token", cert: cert, key: key}
-	if credentials, err := loadCredentials(credentialsPath); err == nil {
+	config := syncConfig{tokenPath: tokenPath, apiBase: "https://health.googleapis.com/v4", authURL: "https://accounts.google.com/o/oauth2/v2/auth", tokenURL: "https://oauth2.googleapis.com/token", cert: cert, key: key, hostedURL: hostedURL}
+	redirect := callbackURL
+	if hostedURL != "" {
+		redirect = hostedURL + "/oauth/callback"
+	}
+	if credentials, err := loadCredentials(credentialsPath, redirect); err == nil {
 		config.clientID, config.clientSecret = credentials.Web.ClientID, credentials.Web.ClientSecret
 	}
 	syncer := newSleepSync(db, config)
@@ -114,13 +132,27 @@ func run(dbPath, input, cert, key, port, credentialsPath, tokenPath string) erro
 	if _, err := syncer.readToken(); err == nil && config.clientID != "" {
 		syncer.begin()
 	}
-	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
+	listener, err := net.Listen("tcp", net.JoinHostPort(listen, port))
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
-	server := http.Server{Handler: logging.Handler(localhostHandler(app.handler()), false), ReadHeaderTimeout: 5 * time.Second}
+	handler := localhostHandler(app.handler())
+	if hostedURL != "" {
+		u, _ := url.Parse(hostedURL)
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !strings.EqualFold(r.Host, u.Host) {
+				http.Error(w, "Invalid host", http.StatusBadRequest)
+				return
+			}
+			app.handler().ServeHTTP(w, r)
+		})
+	}
+	server := http.Server{Handler: logging.Handler(handler, false), ReadHeaderTimeout: 5 * time.Second}
 	slog.Info("dashboard listening", "port", port)
+	if hostedURL != "" {
+		return server.Serve(listener)
+	}
 	return server.ServeTLS(listener, cert, key)
 }
 
@@ -241,6 +273,9 @@ func (a application) handler() http.Handler {
 		mux.HandleFunc("GET /api/sync", a.sync.status)
 		mux.HandleFunc("POST /api/sync", a.sync.start)
 		mux.HandleFunc("POST /api/connect", a.sync.connect)
+		if a.sync.config.hostedURL != "" {
+			mux.HandleFunc("GET /oauth/callback", a.sync.hostedCallback)
+		}
 	}
 	for _, metric := range []string{"steps", "resting-heart-rate", "heart-rate-variability"} {
 		m := metric
