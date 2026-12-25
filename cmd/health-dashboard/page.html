@@ -175,6 +175,9 @@
         stroke: #304d92;
         stroke-width: 2.5;
       }
+      .average-point {
+        fill: #304d92;
+      }
       .legend {
         display: flex;
         gap: 1rem;
@@ -578,6 +581,8 @@
           if (toggle.checked && d.average_minutes !== null) {
             const y = baseline - (d.average_minutes / top) * height;
             path += (path ? " L" : "M") + (x + step / 2) + " " + y;
+            if (values[i - 1]?.average_minutes == null && values[i + 1]?.average_minutes == null)
+              chart.append(svg("circle", { cx: x + step / 2, cy: y, r: 2.5, class: "average-point" }));
           } else if (path) {
             chart.append(svg("path", { d: path, class: "average" }));
             path = "";
@@ -781,9 +786,12 @@
           const unitLabel=svg("text",{x:65,y:12,"text-anchor":"start",class:"axis"});unitLabel.textContent=unit;graph.append(unitLabel);
           let points=[];
           days.forEach((d,i)=>{
-            const row=document.createElement("tr"); for (const text of [d.date+(d.in_progress?" · in progress":""),format(d.value),format(d.average)]) {const cell=document.createElement("td");cell.textContent=text;row.append(cell)} tbody.append(row);
+            const row=document.createElement("tr"); for (const text of [d.date+(d.in_progress?" · in progress":""),format(d.value),average.checked?format(d.average):"—"]) {const cell=document.createElement("td");cell.textContent=text;row.append(cell)} tbody.append(row);
             if(d.value!==null){const height=Math.max(1,200-y(d.value)); const bar=svg("rect",{x:x(i)-Math.max(0.5,407.5/days.length-1),y:200-height,width:Math.max(1,815/days.length-2),height,class:d.in_progress?"bar today":"bar"});const title=svg("title",{});title.textContent=d.date+" · "+format(d.value)+(d.in_progress?" · in progress":"");bar.append(title);graph.append(bar)}
-            if(average.checked && d.average!==null) points.push(`${x(i)},${y(d.average)}`); else {if(points.length>1)graph.append(svg("polyline",{points:points.join(" "),class:"average"}));points=[]}
+            if(average.checked && d.average!==null) {
+              points.push(`${x(i)},${y(d.average)}`);
+              if(days[i-1]?.average == null && days[i+1]?.average == null) graph.append(svg("circle",{cx:x(i),cy:y(d.average),r:2.5,class:"average-point"}));
+            } else {if(points.length>1)graph.append(svg("polyline",{points:points.join(" "),class:"average"}));points=[]}
           });
           if(points.length>1)graph.append(svg("polyline",{points:points.join(" "),class:"average"}));
           if(days.length){for(const [idx,anchor] of [[0,"start"],[days.length-1,"end"]]){const text=svg("text",{x:x(idx),y:225,"text-anchor":anchor,class:"axis metric-axis-end"});text.textContent=days[idx].date;graph.append(text)}

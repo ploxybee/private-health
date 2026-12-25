@@ -18,6 +18,41 @@ import (
 	"golang.org/x/oauth2"
 )
 
+func doRequestWithRetry(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		resp, err := client.Do(req)
+		if err != nil || (resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable) || attempt == 2 {
+			return resp, err
+		}
+		delay := time.Duration(attempt+1) * time.Second
+		if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
+			if seconds, err := strconv.Atoi(retryAfter); err == nil && seconds >= 0 {
+				if requested := time.Duration(seconds) * time.Second; requested > delay {
+					delay = requested
+				}
+			} else if when, err := http.ParseTime(retryAfter); err == nil {
+				if requested := time.Until(when); requested > delay {
+					delay = requested
+				}
+			}
+		}
+		resp.Body.Close()
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		if req.GetBody != nil {
+			req.Body, err = req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+}
+
 type syncConfig struct {
 	tokenPath, apiBase, tokenURL, clientID, clientSecret string
 	authURL, cert, key                                   string
@@ -341,21 +376,7 @@ func (s *sleepSync) fetchSleep(ctx context.Context, client *http.Client, filter 
 		if err != nil {
 			return err
 		}
-		var resp *http.Response
-		for attempt := 0; ; attempt++ {
-			resp, err = client.Do(req)
-			if err != nil || (resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable) || attempt == 2 {
-				break
-			}
-			resp.Body.Close()
-			timer := time.NewTimer(time.Duration(attempt+1) * time.Second)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
-		}
+		resp, err := doRequestWithRetry(ctx, client, req)
 		if err != nil {
 			return err
 		}

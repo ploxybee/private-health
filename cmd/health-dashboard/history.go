@@ -35,23 +35,6 @@ func dueHistory(last string, now time.Time) bool {
 	return err != nil || !now.Before(t.Add(7*24*time.Hour))
 }
 
-func getHistoryResponse(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
-	for attempt := 0; ; attempt++ {
-		resp, err := client.Do(req)
-		if err != nil || (resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable) || attempt == 2 {
-			return resp, err
-		}
-		resp.Body.Close()
-		timer := time.NewTimer(time.Duration(attempt+1) * time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-timer.C:
-		}
-	}
-}
-
 func (s *sleepSync) historySleep(ctx context.Context, client *http.Client, now time.Time) error {
 	active := s.metadata("history_sleep_active") == "1"
 	if !active {
@@ -93,7 +76,7 @@ func (s *sleepSync) discoverSteps(ctx context.Context, client *http.Client) (str
 		if err != nil {
 			return "", err
 		}
-		resp, err := getHistoryResponse(ctx, client, req)
+		resp, err := doRequestWithRetry(ctx, client, req)
 		if err != nil {
 			return "", err
 		}
@@ -263,7 +246,7 @@ func (s *sleepSync) historyDaily(ctx context.Context, client *http.Client, metri
 		if err != nil {
 			return err
 		}
-		resp, err := getHistoryResponse(ctx, client, req)
+		resp, err := doRequestWithRetry(ctx, client, req)
 		if err != nil {
 			return err
 		}

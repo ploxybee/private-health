@@ -68,27 +68,7 @@ func (s *sleepSync) syncDailyMetric(ctx context.Context, client *http.Client, me
 		if err != nil {
 			return err
 		}
-		var resp *http.Response
-		for attempt := 0; ; attempt++ {
-			resp, err = client.Do(req)
-			if err != nil || (resp.StatusCode != 429 && resp.StatusCode != 503) || attempt == 2 {
-				break
-			}
-			resp.Body.Close()
-			timer := time.NewTimer(time.Duration(attempt+1) * time.Second)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
-			if req.GetBody != nil {
-				req.Body, err = req.GetBody()
-				if err != nil {
-					return err
-				}
-			}
-		}
+		resp, err := doRequestWithRetry(ctx, client, req)
 		if err != nil {
 			return err
 		}
