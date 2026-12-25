@@ -22,20 +22,46 @@ type syncConfig struct {
 	tokenPath, apiBase, tokenURL, clientID, clientSecret string
 	authURL, cert, key                                   string
 	httpClient                                           *http.Client
+	now                                                  func() time.Time
 }
 type sleepSync struct {
-	db        *sql.DB
-	config    syncConfig
-	mu        sync.Mutex
-	running   bool
-	failure   string
-	reconnect bool
+	db             *sql.DB
+	config         syncConfig
+	mu             sync.Mutex
+	running        bool
+	failure        string
+	reconnect      bool
+	metricFailures map[string]string
 }
 
 func newSleepSync(db *sql.DB, config syncConfig) *sleepSync {
-	return &sleepSync{db: db, config: config}
+	return &sleepSync{db: db, config: config, metricFailures: map[string]string{}}
+}
+func (s *sleepSync) now() time.Time {
+	if s.config.now != nil {
+		return s.config.now()
+	}
+	return time.Now()
 }
 func saveRefreshToken(path, token string) error {
+	scopes, _ := tokenScopes(path)
+	return saveRefreshTokenWithScopes(path, token, scopes)
+}
+func tokenScopes(path string) ([]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var value struct {
+		Scopes []string `json:"scopes"`
+	}
+	if err := json.NewDecoder(io.LimitReader(f, 65536)).Decode(&value); err != nil {
+		return nil, err
+	}
+	return value.Scopes, nil
+}
+func saveRefreshTokenWithScopes(path, token string, scopes []string) error {
 	if token == "" {
 		return errors.New("missing refresh token")
 	}
@@ -48,7 +74,10 @@ func saveRefreshToken(path, token string) error {
 	}
 	defer os.Remove(f.Name())
 	if err = f.Chmod(0600); err == nil {
-		err = json.NewEncoder(f).Encode(map[string]string{"refresh_token": token})
+		err = json.NewEncoder(f).Encode(struct {
+			RefreshToken string   `json:"refresh_token"`
+			Scopes       []string `json:"scopes,omitempty"`
+		}{token, scopes})
 	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
@@ -78,6 +107,10 @@ func (s *sleepSync) readToken() (string, error) {
 func (s *sleepSync) status(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	running, failure, reconnect := s.running, s.failure, s.reconnect
+	metrics := make(map[string]string, len(s.metricFailures))
+	for metric, message := range s.metricFailures {
+		metrics[metric] = message
+	}
 	s.mu.Unlock()
 	connection := "connected"
 	if _, err := s.readToken(); err != nil {
@@ -89,11 +122,51 @@ func (s *sleepSync) status(w http.ResponseWriter, r *http.Request) {
 		connection = "reconnect"
 	}
 	var last, progress string
-	_ = s.db.QueryRow(`SELECT value FROM app_metadata WHERE key='sleep_last_sync'`).Scan(&last)
+	_ = s.db.QueryRow(`SELECT value FROM app_metadata WHERE key='metrics_last_sync'`).Scan(&last)
 	_ = s.db.QueryRow(`SELECT value FROM app_metadata WHERE key='sleep_backfill_status'`).Scan(&progress)
+	history := make(map[string]string)
+	metricSuccess := make(map[string]string)
+	for _, metric := range []string{"sleep", "steps", "resting-heart-rate", "heart-rate-variability"} {
+		history[metric] = s.metadata("history_" + metric + "_status")
+		metricSuccess[metric] = s.metadata("metric_" + metric + "_last")
+		if message := s.metadata("metric_" + metric + "_error"); message != "" {
+			metrics[metric] = message
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(map[string]any{"connection": connection, "running": running, "error": failure, "last_success": last, "backfill": progress})
+	_ = json.NewEncoder(w).Encode(map[string]any{"connection": connection, "running": running, "error": failure, "last_success": last, "backfill": progress, "metrics": metrics, "metric_success": metricSuccess, "history": history})
+}
+
+func (s *sleepSync) schedule(ctx context.Context) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	s.scheduleTicks(ctx, ticker.C)
+}
+
+func (s *sleepSync) scheduleTicks(ctx context.Context, ticks <-chan time.Time) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now, ok := <-ticks:
+			if !ok {
+				return
+			}
+			last, err := time.Parse(time.RFC3339Nano, s.metadata("metrics_last_sync"))
+			due := err != nil || !now.Before(last.Add(24*time.Hour))
+			for _, metric := range []string{"sleep", "steps", "resting-heart-rate", "heart-rate-variability"} {
+				if dueHistory(s.metadata("history_"+metric+"_last"), now) {
+					due = true
+				}
+			}
+			if due {
+				if _, err := s.readToken(); err == nil && s.config.clientID != "" {
+					s.begin()
+				}
+			}
+		}
+	}
 }
 func (s *sleepSync) start(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
@@ -139,7 +212,7 @@ func (s *sleepSync) run() {
 	defer s.mu.Unlock()
 	s.running = false
 	if err != nil {
-		s.failure = "Sleep sync failed. Try again; reconnect if authorization has expired."
+		s.failure = "One or more metrics failed. Retry or reconnect if access has expired."
 	}
 }
 func (s *sleepSync) doSync(ctx context.Context) error {
@@ -174,25 +247,77 @@ func (s *sleepSync) doSync(ctx context.Context) error {
 	s.mu.Unlock()
 	client := oauth2.NewClient(ctx, oauth2.ReuseTokenSource(token, ts))
 	client.Timeout = 30 * time.Second
-	now := time.Now().In(time.Local)
+	now := s.now().In(time.Local)
 	end := now.AddDate(0, 0, 1).Format(dateLayout)
 	start := now.AddDate(0, 0, -6).Format(dateLayout)
-	if err := s.fetchSleep(ctx, client, fmt.Sprintf(`sleep.interval.civil_end_time >= %q AND sleep.interval.civil_end_time < %q`, start, end), false); err != nil {
-		return err
+	sleepErr := s.fetchSleep(ctx, client, fmt.Sprintf(`sleep.interval.civil_end_time >= %q AND sleep.interval.civil_end_time < %q`, start, end), false)
+	failures := make(map[string]string)
+	if sleepErr != nil {
+		failures["sleep"] = "Sleep sync failed; retry or reconnect."
 	}
-	var backfill string
-	_ = s.db.QueryRow(`SELECT value FROM app_metadata WHERE key='sleep_backfill_status'`).Scan(&backfill)
-	if backfill != "complete" {
-		if err := s.fetchSleep(ctx, client, "", true); err != nil {
+	from := now.AddDate(0, 0, -6)
+	until := now.AddDate(0, 0, 1)
+	for _, metric := range []string{"steps", "resting-heart-rate", "heart-rate-variability"} {
+		if err := s.syncDailyMetric(ctx, client, metric, from, until); err != nil {
+			failures[metric] = "Sync failed; retry or check permission."
+		}
+	}
+	for _, metric := range []string{"sleep", "steps", "resting-heart-rate", "heart-rate-variability"} {
+		values := map[string]string{"metric_" + metric + "_error": failures[metric]}
+		if failures[metric] == "" {
+			values["metric_"+metric+"_last"] = s.now().UTC().Format(time.RFC3339Nano)
+		}
+		if err := s.putMetadata(values); err != nil {
 			return err
 		}
 	}
-	_, err = s.db.Exec(`INSERT INTO app_metadata(key,value) VALUES('sleep_last_sync',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, time.Now().UTC().Format(time.RFC3339Nano))
-	return err
+	s.mu.Lock()
+	s.metricFailures = failures
+	s.mu.Unlock()
+	if len(failures) == 0 {
+		_, err = s.db.Exec(`INSERT INTO app_metadata(key,value) VALUES('metrics_last_sync',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, s.now().UTC().Format(time.RFC3339Nano))
+		if err != nil {
+			return err
+		}
+	}
+	if failures["sleep"] == "" {
+		if err := s.historySleep(ctx, client, now); err != nil {
+			_ = s.putMetadata(map[string]string{"history_sleep_status": "History incomplete; retry sync or check permission."})
+			if sleepErr == nil {
+				sleepErr = err
+			}
+		}
+	}
+	for _, metric := range []string{"resting-heart-rate", "heart-rate-variability"} {
+		if failures[metric] == "" {
+			if err := s.historyDaily(ctx, client, metric, now); err != nil {
+				_ = s.putMetadata(map[string]string{"history_" + metric + "_status": "History incomplete; retry sync or check permission."})
+			}
+		}
+	}
+	if failures["steps"] == "" {
+		if err := s.historySteps(ctx, client, now); err != nil {
+			_ = s.putMetadata(map[string]string{"history_steps_status": "History incomplete; retry sync or check permission."})
+		}
+	}
+	if len(failures) > 0 || sleepErr != nil {
+		return errors.New("one or more metrics or history fetches failed")
+	}
+	return nil
 }
+
+type sleepSyncPage struct {
+	DataPoints []struct {
+		Name  string          `json:"dataPointName"`
+		Sleep json.RawMessage `json:"sleep"`
+	} `json:"dataPoints"`
+	Next string `json:"nextPageToken"`
+}
+
 func (s *sleepSync) fetchSleep(ctx context.Context, client *http.Client, filter string, backfill bool) error {
 	next := ""
 	seen := map[string]bool{}
+	var pending sleepSyncPage
 	if backfill {
 		_ = s.db.QueryRow(`SELECT value FROM app_metadata WHERE key='sleep_backfill_token'`).Scan(&next)
 	}
@@ -247,13 +372,7 @@ func (s *sleepSync) fetchSleep(ctx context.Context, client *http.Client, filter 
 			}
 			return fmt.Errorf("Google Health HTTP %d", resp.StatusCode)
 		}
-		var page struct {
-			DataPoints []struct {
-				Name  string          `json:"dataPointName"`
-				Sleep json.RawMessage `json:"sleep"`
-			} `json:"dataPoints"`
-			Next string `json:"nextPageToken"`
-		}
+		var page sleepSyncPage
 		if err := json.Unmarshal(body, &page); err != nil {
 			return err
 		}
@@ -261,52 +380,73 @@ func (s *sleepSync) fetchSleep(ctx context.Context, client *http.Client, filter 
 			return errors.New("repeated page token")
 		}
 		seen[page.Next] = true
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		err = func() error {
-			defer tx.Rollback()
-			for _, point := range page.DataPoints {
-				var v sleepSession
-				if point.Name == "" || json.Unmarshal(point.Sleep, &v) != nil {
-					return errors.New("invalid sleep session")
-				}
-				t, err := time.Parse(time.RFC3339Nano, v.Interval.EndTime)
-				if err != nil {
-					return err
-				}
-				offset, err := time.ParseDuration(v.Interval.EndUTCOffset)
-				if err != nil || offset < -24*time.Hour || offset > 24*time.Hour {
-					return errors.New("invalid offset")
-				}
-				var minutes any
-				if n, e := strconv.ParseInt(v.Summary.MinutesAsleep, 10, 64); e == nil && n >= 0 {
-					minutes = n
-				}
-				_, err = tx.Exec(`INSERT INTO sleep_sessions(source_id,end_time,end_offset,local_date,minutes_asleep,source_json) VALUES(?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET end_time=excluded.end_time,end_offset=excluded.end_offset,local_date=excluded.local_date,minutes_asleep=excluded.minutes_asleep,source_json=excluded.source_json`, point.Name, v.Interval.EndTime, v.Interval.EndUTCOffset, t.UTC().Add(offset).Format(dateLayout), minutes, string(point.Sleep))
-				if err != nil {
+		if backfill {
+			if err := s.saveSleepPage(ctx, page, true); err != nil {
+				return err
+			}
+		} else {
+			pending.DataPoints = append(pending.DataPoints, page.DataPoints...)
+			if page.Next == "" {
+				if err := s.saveSleepPage(ctx, pending, false); err != nil {
 					return err
 				}
 			}
-			if backfill {
-				for k, v := range map[string]string{"sleep_backfill_token": page.Next, "sleep_backfill_status": "in progress"} {
-					if page.Next == "" && k == "sleep_backfill_status" {
-						v = "complete"
-					}
-					if _, err := tx.Exec(`INSERT INTO app_metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {
-						return err
-					}
-				}
-			}
-			return tx.Commit()
-		}()
-		if err != nil {
-			return err
 		}
 		if page.Next == "" {
 			return nil
 		}
 		next = page.Next
 	}
+}
+
+func (s *sleepSync) saveSleepPage(ctx context.Context, page sleepSyncPage, backfill bool) error {
+	pages := 0
+	if backfill {
+		pages, _ = strconv.Atoi(s.metadata("history_sleep_pages"))
+		pages++
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	err = func() error {
+		defer tx.Rollback()
+		for _, point := range page.DataPoints {
+			var v sleepSession
+			if point.Name == "" || json.Unmarshal(point.Sleep, &v) != nil {
+				return errors.New("invalid sleep session")
+			}
+			t, err := time.Parse(time.RFC3339Nano, v.Interval.EndTime)
+			if err != nil {
+				return err
+			}
+			offset, err := time.ParseDuration(v.Interval.EndUTCOffset)
+			if err != nil || offset < -24*time.Hour || offset > 24*time.Hour {
+				return errors.New("invalid offset")
+			}
+			var minutes any
+			if n, e := strconv.ParseInt(v.Summary.MinutesAsleep, 10, 64); e == nil && n >= 0 {
+				minutes = n
+			}
+			_, err = tx.Exec(`INSERT INTO sleep_sessions(source_id,end_time,end_offset,local_date,minutes_asleep,source_json) VALUES(?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET end_time=excluded.end_time,end_offset=excluded.end_offset,local_date=excluded.local_date,minutes_asleep=excluded.minutes_asleep,source_json=excluded.source_json`, point.Name, v.Interval.EndTime, v.Interval.EndUTCOffset, t.UTC().Add(offset).Format(dateLayout), minutes, string(point.Sleep))
+			if err != nil {
+				return err
+			}
+		}
+		if backfill {
+			for k, v := range map[string]string{"sleep_backfill_token": page.Next, "sleep_backfill_status": "in progress", "history_sleep_pages": strconv.Itoa(pages), "history_sleep_status": fmt.Sprintf("Fetched %d pages", pages)} {
+				if page.Next == "" && k == "sleep_backfill_status" {
+					v = "complete"
+				}
+				if _, err := tx.Exec(`INSERT INTO app_metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {
+					return err
+				}
+			}
+		}
+		return tx.Commit()
+	}()
+	if err != nil {
+		return err
+	}
+	return nil
 }

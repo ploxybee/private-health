@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	_ "embed"
 	"encoding/json"
@@ -99,6 +100,9 @@ func run(dbPath, input, cert, key, port, credentialsPath, tokenPath string) erro
 	}
 	syncer := newSleepSync(db, config)
 	app := application{db: db, now: time.Now, sync: syncer}
+	schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
+	defer cancelScheduler()
+	go syncer.schedule(schedulerCtx)
 	if _, err := syncer.readToken(); err == nil && config.clientID != "" {
 		syncer.begin()
 	}
@@ -124,6 +128,8 @@ func localhostHandler(next http.Handler) http.Handler {
 }
 
 func initialize(db *sql.DB, path string) error {
+	// Serialize SQLite access so background writes cannot fail on concurrent dashboard reads.
+	db.SetMaxOpenConns(1)
 	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS app_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS sleep_sessions (source_id TEXT PRIMARY KEY, end_time TEXT NOT NULL, end_offset TEXT NOT NULL, local_date TEXT NOT NULL, minutes_asleep INTEGER, source_json TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS daily_metrics (metric TEXT NOT NULL, local_date TEXT NOT NULL, value REAL NOT NULL, PRIMARY KEY(metric,local_date));`)

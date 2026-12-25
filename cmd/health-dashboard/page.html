@@ -255,7 +255,8 @@
       <section class="card" aria-labelledby="connection-heading">
         <h2 id="connection-heading">Google Health connection</h2>
         <p id="sync-status" role="status">Checking connection…</p>
-        <p>Testing-mode access can expire after seven days. Reconnect when prompted.</p>
+        <ul id="metric-sync-status" aria-label="Metric sync status"></ul>
+        <p>Connect to grant read-only access to sleep, steps, and heart metrics. Testing-mode access can expire after seven days; reconnect when prompted.</p>
         <div class="controls">
           <button type="button" id="connect-health">Connect or reconnect</button>
           <button type="button" id="sync-health">Sync now</button>
@@ -349,6 +350,7 @@
         const status = document.getElementById("sync-status");
         const connect = document.getElementById("connect-health");
         const sync = document.getElementById("sync-health");
+        const metricStatus = document.getElementById("metric-sync-status");
         let wasRunning = false;
         let lastSuccess = null;
         async function refreshSyncStatus() {
@@ -357,9 +359,16 @@
             if (!response.ok) throw Error("Cannot check connection.");
             const data = await response.json();
             const connection = data.connection === "connected" ? "Connected" : data.connection === "reconnect" ? "Authorization expired or revoked; reconnect to continue" : data.connection === "unavailable" ? "OAuth client credentials are unavailable; check setup" : "Not connected";
-            status.textContent = [connection, data.running ? "Sync in progress" : "", data.last_success ? `Last successful sync: ${new Date(data.last_success).toLocaleString()}` : "", data.backfill ? `History: ${data.backfill}` : "", data.error || ""].filter(Boolean).join(". ");
+            status.textContent = [connection, data.running ? "Sync in progress" : "", data.last_success ? `Last successful recent sync: ${new Date(data.last_success).toLocaleString()}` : "", data.error || ""].filter(Boolean).join(". ");
+            metricStatus.replaceChildren();
+            for (const [key, label] of [["sleep", "Sleep"], ["steps", "Steps"], ["resting-heart-rate", "Resting heart rate"], ["heart-rate-variability", "Heart rate variability"]]) {
+              const item = document.createElement("li");
+              const last = data.metric_success?.[key];
+              item.textContent = [label, data.metrics?.[key] || (last ? `Last updated ${new Date(last).toLocaleString()}` : "Not yet synced"), data.history?.[key] ? `History: ${data.history[key]}` : ""].filter(Boolean).join(" — ");
+              metricStatus.append(item);
+            }
             sync.disabled = data.running || data.connection !== "connected";
-            if (((wasRunning && !data.running) || (lastSuccess !== null && lastSuccess !== data.last_success)) && window.refreshSleepChart) window.refreshSleepChart();
+            if ((wasRunning && !data.running) || (lastSuccess !== null && lastSuccess !== data.last_success)) { if (window.refreshSleepChart) window.refreshSleepChart(); window.dispatchEvent(new Event("health-sync-complete")); }
             wasRunning = data.running;
             lastSuccess = data.last_success;
           } catch (error) { status.textContent = error.message; }
@@ -791,7 +800,7 @@
           controller?.abort();controller=new AbortController();status.textContent="Loading…";
           try {const response=await fetch(`/api/${metric}?range=${select.value}`,{cache:"no-store",signal:controller.signal});if(!response.ok)throw Error("Unable to load history.");days=await response.json();status.textContent=days.some(d=>d.value!==null)?"Missing days are gaps; today is in progress.":"No records for this period.";draw()}catch(e){if(e.name!=="AbortError"){status.textContent=e.message;days=[];draw()}}
         }
-        select.addEventListener("change",loadMetric);average.addEventListener("change",draw);
+        select.addEventListener("change",loadMetric);average.addEventListener("change",draw);window.addEventListener("health-sync-complete",loadMetric);
         graph.addEventListener("keydown",event=>{
           if(!days.length || !["ArrowLeft","ArrowRight","Home","End","Escape"].includes(event.key)) return;
           event.preventDefault();

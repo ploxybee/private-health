@@ -71,6 +71,7 @@ func importMetrics(db *sql.DB, samplePath string) error {
 		}
 		err = func() error {
 			defer tx.Rollback()
+			seen := map[string]bool{}
 			for _, raw := range pages {
 				var page struct {
 					DataPoints []struct {
@@ -98,7 +99,11 @@ func importMetrics(db *sql.DB, samplePath string) error {
 					if e != nil || value < 0 {
 						return errors.New("invalid metric value")
 					}
-					_, e = tx.Exec(`INSERT INTO daily_metrics(metric,local_date,value) VALUES(?,?,?)`, source.metric, date, value)
+					if seen[date] {
+						return errors.New("duplicate metric date")
+					}
+					seen[date] = true
+					_, e = tx.Exec(`INSERT INTO daily_metrics(metric,local_date,value) VALUES(?,?,?) ON CONFLICT(metric,local_date) DO NOTHING`, source.metric, date, value)
 					return e
 				}
 				for _, p := range page.DataPoints {
