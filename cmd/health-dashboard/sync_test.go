@@ -168,13 +168,15 @@ func TestStepSyncDistinguishesZeroFromMissing(t *testing.T) {
 func TestStepsHistoryIsBackfilled(t *testing.T) {
 	old := time.Now().In(time.Local).AddDate(0, 0, -200)
 	oldDate := old.Format(dateLayout)
+	positive := old.AddDate(0, 0, 1)
+	positiveDate := positive.Format(dateLayout)
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		body := `{"dataPoints":[]}`
 		switch {
 		case r.URL.Path == "/token":
 			body = `{"access_token":"access","token_type":"Bearer","expires_in":3600}`
 		case strings.HasSuffix(r.URL.Path, "/steps/dataPoints"):
-			body = fmt.Sprintf(`{"dataPoints":[{"steps":{"interval":{"startTime":%q,"startUtcOffset":"0s"}}}]}`, old.UTC().Format(time.RFC3339))
+			body = fmt.Sprintf(`{"dataPoints":[{"steps":{"interval":{"startTime":%q,"startUtcOffset":"0s"}}},{"steps":{"interval":{"startTime":%q,"startUtcOffset":"0s"},"count":"4321"}}]}`, old.UTC().Format(time.RFC3339), positive.UTC().Format(time.RFC3339))
 		case strings.HasSuffix(r.URL.Path, "/steps/dataPoints:dailyRollUp"):
 			var request struct {
 				Range struct {
@@ -191,10 +193,14 @@ func TestStepsHistoryIsBackfilled(t *testing.T) {
 			}
 			start, _ := request.Range.Start.Date.date()
 			end, _ := request.Range.End.Date.date()
-			body = `{"rollupDataPoints":[]}`
+			var points []string
 			if start <= oldDate && oldDate < end {
-				body = fmt.Sprintf(`{"rollupDataPoints":[{"civilStartTime":{"date":{"year":%d,"month":%d,"day":%d}},"steps":{"countSum":"4321"}}]}`, old.Year(), int(old.Month()), old.Day())
+				points = append(points, fmt.Sprintf(`{"civilStartTime":{"date":{"year":%d,"month":%d,"day":%d}},"steps":{"countSum":"0"}}`, old.Year(), int(old.Month()), old.Day()))
 			}
+			if start <= positiveDate && positiveDate < end {
+				points = append(points, fmt.Sprintf(`{"civilStartTime":{"date":{"year":%d,"month":%d,"day":%d}},"steps":{"countSum":"4321"}}`, positive.Year(), int(positive.Month()), positive.Day()))
+			}
+			body = `{"rollupDataPoints":[` + strings.Join(points, ",") + `]}`
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{"Content-Type": []string{"application/json"}}}, nil
 	})}
@@ -225,10 +231,29 @@ func TestStepsHistoryIsBackfilled(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	if !strings.Contains(w.Body.String(), `"steps":"complete"`) {
+		t.Fatalf("history did not complete: %s", w.Body.String())
+	}
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/steps?range=all", nil))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"value":4321`) {
 		t.Fatal("historical steps not available")
+	}
+	var days []metricDay
+	if err := json.Unmarshal(w.Body.Bytes(), &days); err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, d := range days {
+		if d.Date == oldDate {
+			found = true
+			if d.Value == nil || *d.Value != 0 {
+				t.Fatal("earliest zero-only day was missed")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("earliest zero-only day was not included")
 	}
 }
 
@@ -315,6 +340,140 @@ func TestStepDiscoveryResumesAcrossRestart(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/steps?range=all", nil))
 	if !strings.Contains(w.Body.String(), `"value":3210`) || first.Load() != 1 || second.Load() != 2 {
 		t.Fatalf("step discovery did not resume: first=%d second=%d", first.Load(), second.Load())
+	}
+}
+
+func TestUnverifiedStepHistoryIsRescannedBeforeCompletion(t *testing.T) {
+	var scans atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{"dataPoints":[]}`
+		if r.URL.Path == "/token" {
+			body = `{"access_token":"access","token_type":"Bearer","expires_in":3600}`
+		}
+		if strings.HasSuffix(r.URL.Path, "/steps/dataPoints") {
+			scans.Add(1)
+			body = `{"dataPoints":[{"steps":{"interval":{"startTime":"2026-01-01T00:00:00Z","startUtcOffset":"0s"},"count":"1"}}]}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{"Content-Type": []string{"application/json"}}}, nil
+	})}
+	dir := t.TempDir()
+	db, _ := openApp(t, filepath.Join(dir, "db"), filepath.Join(dir, "missing.json"))
+	defer db.Close()
+	config := syncConfig{tokenPath: filepath.Join(dir, "token.json"), apiBase: "https://google.test", tokenURL: "https://google.test/token", clientID: "client", clientSecret: "secret", httpClient: client}
+	if err := saveRefreshToken(config.tokenPath, "refresh"); err != nil {
+		t.Fatal(err)
+	}
+	s := newSleepSync(db, config)
+	if err := s.putMetadata(map[string]string{"history_steps_phase": "", "history_steps_status": "Fetched; earliest coverage not yet verified", "history_steps_earliest": "2026-01-01", "history_steps_next": "2026-12-26", "history_steps_end": "2026-12-26", "history_steps_last": time.Now().UTC().Format(time.RFC3339Nano)}); err != nil {
+		t.Fatal(err)
+	}
+	h := application{db: db, now: time.Now, sync: s}.handler()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/sync", nil))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/api/sync", nil))
+		var v struct {
+			Running bool              `json:"running"`
+			History map[string]string `json:"history"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &v)
+		if !v.Running {
+			if v.History["steps"] != "complete" || scans.Load() != 1 {
+				t.Fatalf("status=%q scans=%d", v.History["steps"], scans.Load())
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("sync timed out")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestNoStepIntervalsCompletesHistory(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{"dataPoints":[]}`
+		if r.URL.Path == "/token" {
+			body = `{"access_token":"access","token_type":"Bearer","expires_in":3600}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{"Content-Type": []string{"application/json"}}}, nil
+	})}
+	dir := t.TempDir()
+	db, _ := openApp(t, filepath.Join(dir, "db"), filepath.Join(dir, "missing.json"))
+	defer db.Close()
+	config := syncConfig{tokenPath: filepath.Join(dir, "token.json"), apiBase: "https://google.test", tokenURL: "https://google.test/token", clientID: "client", clientSecret: "secret", httpClient: client}
+	if err := saveRefreshToken(config.tokenPath, "refresh"); err != nil {
+		t.Fatal(err)
+	}
+	s := newSleepSync(db, config)
+	h := application{db: db, now: time.Now, sync: s}.handler()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/sync", nil))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/api/sync", nil))
+		var v struct {
+			Running bool              `json:"running"`
+			History map[string]string `json:"history"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &v)
+		if !v.Running {
+			if v.History["steps"] != "complete" {
+				t.Fatalf("empty history status=%q", v.History["steps"])
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("sync timed out")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestStepHistoryWithMissingIntervalsStaysIncomplete(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{"dataPoints":[]}`
+		if r.URL.Path == "/token" {
+			body = `{"access_token":"access","token_type":"Bearer","expires_in":3600}`
+		}
+		if strings.HasSuffix(r.URL.Path, "/steps/dataPoints") {
+			body = `{"dataPoints":[{}]}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{"Content-Type": []string{"application/json"}}}, nil
+	})}
+	dir := t.TempDir()
+	db, _ := openApp(t, filepath.Join(dir, "db"), filepath.Join(dir, "missing.json"))
+	defer db.Close()
+	config := syncConfig{tokenPath: filepath.Join(dir, "token.json"), apiBase: "https://google.test", tokenURL: "https://google.test/token", clientID: "client", clientSecret: "secret", httpClient: client}
+	if err := saveRefreshToken(config.tokenPath, "refresh"); err != nil {
+		t.Fatal(err)
+	}
+	s := newSleepSync(db, config)
+	h := application{db: db, now: time.Now, sync: s}.handler()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/sync", nil))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/api/sync", nil))
+		var v struct {
+			Running bool              `json:"running"`
+			History map[string]string `json:"history"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &v)
+		if !v.Running {
+			if !strings.Contains(v.History["steps"], "incomplete") {
+				t.Fatalf("invalid history was reported as %q", v.History["steps"])
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("sync timed out")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -547,6 +706,60 @@ func TestSchedulerStartsOverdueSync(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("overdue scheduled sync did not complete")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestSchedulerResumesInterruptedStepDiscovery(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	var resumed atomic.Bool
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{"dataPoints":[]}`
+		if r.URL.Path == "/token" {
+			body = `{"access_token":"access","token_type":"Bearer","expires_in":3600}`
+		}
+		if strings.HasSuffix(r.URL.Path, "/steps/dataPoints") {
+			resumed.Store(true)
+			body = `{"dataPoints":[{"steps":{"interval":{"startTime":"2026-12-24T00:00:00Z","startUtcOffset":"0s"},"count":"1"}}]}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{"Content-Type": []string{"application/json"}}}, nil
+	})}
+	dir := t.TempDir()
+	db, _ := openApp(t, filepath.Join(dir, "db"), filepath.Join(dir, "missing.json"))
+	defer db.Close()
+	config := syncConfig{tokenPath: filepath.Join(dir, "token.json"), apiBase: "https://google.test", tokenURL: "https://google.test/token", clientID: "client", clientSecret: "secret", httpClient: client, now: func() time.Time { return now }}
+	if err := saveRefreshToken(config.tokenPath, "refresh"); err != nil {
+		t.Fatal(err)
+	}
+	s := newSleepSync(db, config)
+	meta := map[string]string{"metrics_last_sync": now.Format(time.RFC3339Nano), "history_steps_phase": "scan", "history_steps_end": "2026-12-26", "sleep_backfill_status": "complete"}
+	for _, metric := range []string{"sleep", "steps", "resting-heart-rate", "heart-rate-variability"} {
+		meta["history_"+metric+"_last"] = now.Format(time.RFC3339Nano)
+	}
+	if err := s.putMetadata(meta); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ticks := make(chan time.Time, 1)
+	go s.scheduleTicks(ctx, ticks)
+	ticks <- now
+	h := application{db: db, now: func() time.Time { return now }, sync: s}.handler()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/api/sync", nil))
+		var v struct {
+			Running bool              `json:"running"`
+			History map[string]string `json:"history"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &v)
+		if resumed.Load() && !v.Running && v.History["steps"] == "complete" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("interrupted step discovery did not resume")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

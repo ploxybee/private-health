@@ -127,7 +127,7 @@ func (s *sleepSync) discoverSteps(ctx context.Context, client *http.Client) (str
 		}
 		for _, p := range page.Points {
 			if p.Steps == nil {
-				continue
+				return "", errors.New("step record is missing its interval")
 			}
 			var d string
 			if p.Steps.Interval.CivilStart != nil {
@@ -173,12 +173,22 @@ func (s *sleepSync) historySteps(ctx context.Context, client *http.Client, now t
 	phase := s.metadata("history_steps_phase")
 	if phase == "" {
 		if !dueHistory(s.metadata("history_steps_last"), now) {
-			return nil
+			// Recheck old scans that may have skipped records with no step payload.
+			if s.metadata("history_steps_status") == "Fetched; earliest coverage not yet verified" && s.metadata("history_steps_earliest") != "" && s.metadata("history_steps_next") != "" && s.metadata("history_steps_next") == s.metadata("history_steps_end") {
+				if err := s.putMetadata(map[string]string{"history_steps_phase": "scan", "history_steps_status": "discovering", "history_steps_pages": "0", "history_steps_token": "", "history_steps_earliest": "", "history_steps_end": now.AddDate(0, 0, 1).Format(dateLayout)}); err != nil {
+					return err
+				}
+				phase = "scan"
+			} else {
+				return nil
+			}
 		}
-		if err := s.putMetadata(map[string]string{"history_steps_phase": "scan", "history_steps_status": "discovering", "history_steps_pages": "0", "history_steps_token": "", "history_steps_earliest": "", "history_steps_end": now.AddDate(0, 0, 1).Format(dateLayout)}); err != nil {
-			return err
+		if phase == "" {
+			if err := s.putMetadata(map[string]string{"history_steps_phase": "scan", "history_steps_status": "discovering", "history_steps_pages": "0", "history_steps_token": "", "history_steps_earliest": "", "history_steps_end": now.AddDate(0, 0, 1).Format(dateLayout)}); err != nil {
+				return err
+			}
+			phase = "scan"
 		}
-		phase = "scan"
 	}
 	if phase == "scan" {
 		earliest, err := s.discoverSteps(ctx, client)
@@ -186,7 +196,9 @@ func (s *sleepSync) historySteps(ctx context.Context, client *http.Client, now t
 			return err
 		}
 		if earliest == "" {
-			return errors.New("no step intervals found; historical bounds not verified")
+			// Google returns an interval even for an on-wrist zero, with count omitted.
+			// A completed all-source raw scan with no intervals has no step history to roll up.
+			return s.putMetadata(map[string]string{"history_steps_phase": "", "history_steps_last": now.UTC().Format(time.RFC3339Nano), "history_steps_status": "complete"})
 		}
 		start, err := time.Parse(dateLayout, earliest)
 		if err != nil {
@@ -217,7 +229,7 @@ func (s *sleepSync) historySteps(ctx context.Context, client *http.Client, now t
 		}
 		start = next
 	}
-	return s.putMetadata(map[string]string{"history_steps_phase": "", "history_steps_last": now.UTC().Format(time.RFC3339Nano), "history_steps_status": "Fetched; earliest coverage not yet verified"})
+	return s.putMetadata(map[string]string{"history_steps_phase": "", "history_steps_last": now.UTC().Format(time.RFC3339Nano), "history_steps_status": "complete"})
 }
 
 func (s *sleepSync) historyDaily(ctx context.Context, client *http.Client, metric string, now time.Time) error {

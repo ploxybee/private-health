@@ -159,6 +159,9 @@ func (s *sleepSync) scheduleTicks(ctx context.Context, ticks <-chan time.Time) {
 				if dueHistory(s.metadata("history_"+metric+"_last"), now) {
 					due = true
 				}
+				if s.metadata("history_"+metric+"_active") == "1" || (metric == "steps" && s.metadata("history_steps_phase") != "") {
+					due = true
+				}
 			}
 			if due {
 				if _, err := s.readToken(); err == nil && s.config.clientID != "" {
