@@ -10,7 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"html/template"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/ploxybee/private-health/internal/logging"
 	_ "modernc.org/sqlite"
 )
 
@@ -66,10 +67,17 @@ func main() {
 	addr := flag.String("port", "8443", "localhost HTTPS port")
 	credentials := flag.String("credentials", "private/client_secret.json", "Google OAuth web client JSON")
 	token := flag.String("token", "private/refresh-token.json", "private refresh token path")
+	logDir := flag.String("log-dir", "log", "directory for application logs")
 	flag.Parse()
+	closeLogs := logging.Setup(*logDir)
+	http.DefaultTransport = logging.Transport{Base: http.DefaultTransport}
 	if err := run(*dbPath, *input, *cert, *key, *addr, *credentials, *token); err != nil {
-		log.Fatal(err)
+		slog.Error("dashboard stopped", "reason", "startup or server error")
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		closeLogs()
+		os.Exit(1)
 	}
+	closeLogs()
 }
 
 func run(dbPath, input, cert, key, port, credentialsPath, tokenPath string) error {
@@ -111,8 +119,8 @@ func run(dbPath, input, cert, key, port, credentialsPath, tokenPath string) erro
 		return err
 	}
 	defer listener.Close()
-	server := http.Server{Handler: localhostHandler(app.handler()), ReadHeaderTimeout: 5 * time.Second}
-	log.Printf("Health dashboard listening at https://localhost:%s", port)
+	server := http.Server{Handler: logging.Handler(localhostHandler(app.handler()), false), ReadHeaderTimeout: 5 * time.Second}
+	slog.Info("dashboard listening", "port", port)
 	return server.ServeTLS(listener, cert, key)
 }
 

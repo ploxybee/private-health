@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ploxybee/private-health/internal/logging"
 	"golang.org/x/oauth2"
 )
 
@@ -51,6 +52,7 @@ func loadCredentials(path string) (webCredentials, error) {
 	}
 	return c, errors.New("OAuth client must include https://localhost:8080/oauth/callback")
 }
+
 func (s *sleepSync) connect(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
 		http.Error(w, "Invalid origin", http.StatusForbidden)
@@ -78,13 +80,13 @@ func (s *sleepSync) connect(w http.ResponseWriter, r *http.Request) {
 	}
 	config := oauth2.Config{ClientID: s.config.clientID, ClientSecret: s.config.clientSecret, RedirectURL: callbackURL, Scopes: []string{sleepScope, activityScope, healthMetricsScope}, Endpoint: oauth2.Endpoint{AuthURL: s.config.authURL, TokenURL: s.config.tokenURL}}
 	server := &http.Server{ReadHeaderTimeout: 5 * time.Second}
-	server.Handler = s.callback(config, state, verifier, func() {
+	server.Handler = logging.Handler(s.callback(config, state, verifier, func() {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			_ = server.Shutdown(ctx)
 		}()
-	})
+	}), true)
 	go func() { _ = server.ServeTLS(listener, s.config.cert, s.config.key) }()
 	go func() { time.Sleep(10 * time.Minute); _ = server.Close() }()
 	w.Header().Set("Content-Type", "application/json")

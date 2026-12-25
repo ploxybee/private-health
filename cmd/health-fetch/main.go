@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/ploxybee/private-health/internal/logging"
 	"golang.org/x/oauth2"
 )
 
@@ -53,13 +55,23 @@ func main() {
 		os.Exit(1)
 	}
 }
-func run() error {
+func run() (runErr error) {
 	credPath := flag.String("credentials", "private/client_secret.json", "Google OAuth web client JSON")
 	cert := flag.String("cert", "private/localhost.pem", "trusted localhost TLS certificate")
 	key := flag.String("key", "private/localhost-key.pem", "localhost TLS private key")
 	output := flag.String("output", "private/health-data.json", "output JSON path (must not exist)")
 	dailyFrom := flag.String("daily-steps-from", "", "fetch daily steps for the date range of an existing sample")
+	logDir := flag.String("log-dir", "log", "directory for application logs")
 	flag.Parse()
+	closeLogs := logging.Setup(*logDir)
+	defer func() {
+		if runErr != nil {
+			slog.Error("fetch stopped", "reason", "operation failed")
+		}
+		closeLogs()
+	}()
+	http.DefaultTransport = logging.Transport{Base: http.DefaultTransport}
+	slog.Info("fetch started")
 	b, err := os.ReadFile(*credPath)
 	if err != nil {
 		return fmt.Errorf("read credentials: %w", err)
@@ -184,7 +196,7 @@ func authorize(ctx context.Context, config *oauth2.Config, cert, key string) (*o
 	if err != nil {
 		return nil, fmt.Errorf("listen on localhost:8080: %w", err)
 	}
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	server := &http.Server{Handler: logging.Handler(mux, true), ReadHeaderTimeout: 5 * time.Second}
 	serverErr := make(chan error, 1)
 	go func() { serverErr <- server.ServeTLS(listener, cert, key) }()
 	defer server.Close()

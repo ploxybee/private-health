@@ -89,6 +89,8 @@ This local command retrieves the last 30 calendar days (including today) of reco
 
 The `private/` directory is Git-ignored. Keep its contents and your health data private, including backups. To choose other file paths, see `go run ./cmd/health-fetch -h`; ensure those paths are protected and excluded from Git. A denied permission or failed API request stops the retrieval without saving a partial output. No data is imported until the account owner completes Google consent.
 
+Both commands write structured logs by level to `log/` when started from the repository root. Use `-log-dir` to choose a different directory. Logs contain request metadata but omit request and response bodies, query values, credentials, and health data. If a log file cannot be used, the command reports the problem on stderr and continues.
+
 ## Local sleep dashboard
 
 After creating the local certificate as described above, run `go run ./cmd/health-dashboard` and open [https://localhost:8443](https://localhost:8443). The dashboard listens only on localhost and requires no separate login. A sample is optional.
