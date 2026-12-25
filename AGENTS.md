@@ -1,5 +1,9 @@
 ## Agent skills
 
+### Logs
+
+Application logs are in the repository-root `log/` directory, separated by level. Both commands accept `-log-dir` to override this location.
+
 ### Issue tracker
 
 Issues are tracked in GitHub Issues. See `docs/agents/issue-tracker.md`.

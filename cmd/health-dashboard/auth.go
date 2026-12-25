@@ -16,11 +16,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ploxybee/private-health/internal/logging"
 	"golang.org/x/oauth2"
 )
 
 const callbackURL = "https://localhost:8080/oauth/callback"
 const sleepScope = "https://www.googleapis.com/auth/googlehealth.sleep.readonly"
+const activityScope = "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly"
+const healthMetricsScope = "https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly"
 
 type webCredentials struct {
 	Web struct {
@@ -49,6 +52,7 @@ func loadCredentials(path string) (webCredentials, error) {
 	}
 	return c, errors.New("OAuth client must include https://localhost:8080/oauth/callback")
 }
+
 func (s *sleepSync) connect(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
 		http.Error(w, "Invalid origin", http.StatusForbidden)
@@ -74,20 +78,20 @@ func (s *sleepSync) connect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Cannot start local authorization callback; is port 8080 already in use?", http.StatusConflict)
 		return
 	}
-	config := oauth2.Config{ClientID: s.config.clientID, ClientSecret: s.config.clientSecret, RedirectURL: callbackURL, Scopes: []string{sleepScope}, Endpoint: oauth2.Endpoint{AuthURL: s.config.authURL, TokenURL: s.config.tokenURL}}
+	config := oauth2.Config{ClientID: s.config.clientID, ClientSecret: s.config.clientSecret, RedirectURL: callbackURL, Scopes: []string{sleepScope, activityScope, healthMetricsScope}, Endpoint: oauth2.Endpoint{AuthURL: s.config.authURL, TokenURL: s.config.tokenURL}}
 	server := &http.Server{ReadHeaderTimeout: 5 * time.Second}
-	server.Handler = s.callback(config, state, verifier, func() {
+	server.Handler = logging.Handler(s.callback(config, state, verifier, func() {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			_ = server.Shutdown(ctx)
 		}()
-	})
+	}), true)
 	go func() { _ = server.ServeTLS(listener, s.config.cert, s.config.key) }()
 	go func() { time.Sleep(10 * time.Minute); _ = server.Close() }()
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(map[string]string{"url": config.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.ApprovalForce, oauth2.S256ChallengeOption(verifier))})
+	_ = json.NewEncoder(w).Encode(map[string]string{"url": config.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.ApprovalForce, oauth2.S256ChallengeOption(verifier), oauth2.SetAuthURLParam("include_granted_scopes", "true"))})
 }
 func (s *sleepSync) callback(config oauth2.Config, state, verifier string, done func()) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -110,6 +114,29 @@ func (s *sleepSync) callback(config oauth2.Config, state, verifier string, done 
 			http.Error(w, "Authorization did not provide a refresh token. Return to the dashboard and try again.", http.StatusBadRequest)
 			return
 		}
+		granted := config.Scopes
+		if scope, ok := token.Extra("scope").(string); ok {
+			granted = strings.Fields(scope)
+		}
+		if _, err := s.readToken(); err == nil {
+			previous, _ := tokenScopes(s.config.tokenPath)
+			if len(previous) == 0 {
+				previous = []string{sleepScope}
+			}
+			for _, scope := range previous {
+				found := false
+				for _, current := range granted {
+					if current == scope {
+						found = true
+						break
+					}
+				}
+				if !found {
+					http.Error(w, "Some previously granted permissions were not included; the existing connection was retained. Please reconnect and include them.", http.StatusBadRequest)
+					return
+				}
+			}
+		}
 		client := config.Client(ctx, token)
 		client.Timeout = 30 * time.Second
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, s.config.apiBase+"/users/me/identity", nil)
@@ -124,7 +151,7 @@ func (s *sleepSync) callback(config oauth2.Config, state, verifier string, done 
 			http.Error(w, "Could not verify the linked Google Health account. Return to the dashboard and try again.", http.StatusBadGateway)
 			return
 		}
-		if err = saveRefreshToken(s.config.tokenPath, token.RefreshToken); err != nil {
+		if err = saveRefreshTokenWithScopes(s.config.tokenPath, token.RefreshToken, granted); err != nil {
 			http.Error(w, "Could not save authorization", http.StatusInternalServerError)
 			return
 		}

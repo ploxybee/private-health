@@ -90,6 +90,30 @@ func TestDashboardCanImportSampleAfterStartingEmpty(t *testing.T) {
 		t.Fatalf("sample was not imported after starting empty: %+v", d)
 	}
 }
+
+func TestLateSampleDoesNotOverwriteSyncedMetric(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sample.json")
+	dbPath := filepath.Join(dir, "db")
+	db, _ := openApp(t, dbPath, path)
+	if _, err := db.Exec(`INSERT INTO daily_metrics(metric,local_date,value) VALUES('resting-heart-rate','2026-01-02',75)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	content := strings.Replace(fixture, `"records":{"sleep"`, `"records":{"daily-resting-heart-rate":[{"dataPoints":[{"dailyRestingHeartRate":{"date":{"year":2026,"month":1,"day":2},"beatsPerMinute":"58"}}]}],"sleep"`, 1)
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, h := openApp(t, dbPath, path)
+	defer db.Close()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/api/resting-heart-rate?range=30d", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"value":75`) {
+		t.Fatal("late sample overwrote the synced metric")
+	}
+}
 func TestSleepDashboardImportAndRestart(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sample.json")

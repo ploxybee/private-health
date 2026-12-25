@@ -2,7 +2,7 @@
 
 A personal health hub for collecting and exploring health and environmental data. The first version will import data from a Fitbit Air through the Google Health API and present historical charts and simple trends in a private web interface.
 
-The local dashboard displays sleep, steps, resting heart rate, and heart rate variability from local data. It can connect to Google Health and synchronize sleep; other metrics are imported from samples.
+The local dashboard displays and synchronizes sleep, steps, resting heart rate, and heart rate variability from Google Health. It also works with locally imported data while offline.
 
 ## First version
 
@@ -89,6 +89,8 @@ This local command retrieves the last 30 calendar days (including today) of reco
 
 The `private/` directory is Git-ignored. Keep its contents and your health data private, including backups. To choose other file paths, see `go run ./cmd/health-fetch -h`; ensure those paths are protected and excluded from Git. A denied permission or failed API request stops the retrieval without saving a partial output. No data is imported until the account owner completes Google consent.
 
+Both commands write structured logs by level to `log/` when started from the repository root. Use `-log-dir` to choose a different directory. Logs contain request metadata but omit request and response bodies, query values, credentials, and health data. If a log file cannot be used, the command reports the problem on stderr and continues.
+
 ## Local sleep dashboard
 
 After creating the local certificate as described above, run `go run ./cmd/health-dashboard` and open [https://localhost:8443](https://localhost:8443). The dashboard listens only on localhost and requires no separate login. A sample is optional.
@@ -97,17 +99,19 @@ If available, the application imports sleep sessions from `private/health-data.j
 
 Use `go run ./cmd/health-dashboard -h` to configure paths or the HTTPS port. Keep custom paths private and out of version control.
 
-### Connect and sync sleep
+### Connect and sync health metrics
 
-Use the Google Cloud External / Testing setup, OAuth web client, and locally trusted certificate described above. The client must include `https://localhost:8080/oauth/callback`, and the account must be linked to Google Health. Run the dashboard, select **Connect or reconnect**, then approve read-only sleep access in your browser. After the callback confirms the connection, return to the dashboard. The dashboard stores the refresh token in `private/refresh-token.json` with owner-only permissions; keep this file private and out of version control.
+Use the Google Cloud External / Testing setup, OAuth web client, and locally trusted certificate described above. The client must include `https://localhost:8080/oauth/callback`, and the account must be linked to Google Health. Run the dashboard, select **Connect or reconnect**, then approve the read-only sleep, activity, and health-metrics permissions in your browser. If you previously connected sleep, reconnect to grant the additional permissions. After the callback confirms the connection, return to the dashboard. The dashboard stores the refresh token in `private/refresh-token.json` with owner-only permissions; keep this file private and out of version control.
 
-The dashboard syncs recent sleep on startup and when you select **Sync now**. It fetches older available sleep history in the background, saves progress after each page, and resumes after a failure or restart. Saved sessions remain available offline and are retained if Google stops returning them. A successful later fetch updates matching sessions. The dashboard shows connection and sync status. Sleep sync does not yet update the other metrics.
+The dashboard syncs the latest seven days on startup, roughly daily while running, and when you select **Sync now**. Each metric updates independently after all pages for that metric have been fetched. A failure leaves its saved values in place and does not prevent other metrics from updating. The dashboard shows per-metric errors, history progress, and the last successful recent sync. A previously saved value is retained if Google no longer returns it; a later returned value replaces it, including a recorded zero.
+
+Older available history is fetched in the background, with checkpoints for restart and retry. Approximately weekly, the dashboard checks older history again; if it was stopped, it resumes when next started. Finding the first step date requires scanning Google's raw step intervals, including zero-only intervals; only the earliest date and progress are stored. Daily totals, not the raw intervals, are saved. Google API limits, permissions, or errors can prevent completion; check each metric's history status.
 
 Google Testing-mode refresh tokens can expire after seven days. Tokens can also be revoked or expire for other reasons. When the dashboard asks you to reconnect, repeat the authorization flow; refreshing an access token does not extend that seven-day limit.
 
 ### Manual live check
 
-With your own authorized Google Health account, connect in the dashboard and confirm that sleep data and sync status appear. Restart the dashboard and confirm it syncs without asking for consent again. Then revoke the app's access in your Google Account and use **Sync now**: the dashboard should show that reconnection is needed while previously saved sleep remains visible. Reconnect and confirm sync resumes. This check contacts Google and uses your personal health data; automated tests use synthetic data and a controlled HTTP double instead.
+With your own authorized Google Health account, connect in the dashboard and confirm that all four metrics and their sync status appear. Compare a few daily step totals, including any zero and missing days, with the Google Health app; check the first available dates and the history status. Restart the dashboard and confirm it syncs without asking for consent again. If a permission is missing, confirm that its failure is visible and other granted metrics remain available. The sleep reconnect and revocation flow can be checked by revoking access in your Google Account, selecting **Sync now**, and reconnecting. This check contacts Google and uses your personal health data; automated tests use synthetic data and a controlled HTTP double instead.
 
 ### Daily step totals
 
@@ -117,4 +121,4 @@ The existing sample contains overlapping step intervals. Fetch Google's reconcil
 go run ./cmd/health-fetch -daily-steps-from private/health-data.json -output private/step-rollups.json
 ```
 
-Restart the dashboard to import the rollups. Keep both sample files private. The dashboard imports heart metrics from the original sample, preserves previously imported sleep, and works offline after import. If the step rollups are not yet available, the other charts remain usable. The one-time fetch does not provide automatic sync for those metrics.
+Restart the dashboard to import the rollups. Keep both sample files private. The dashboard imports heart metrics from the original sample, preserves previously imported sleep, and works offline after import. If the step rollups are not yet available, the other charts remain usable. Once authorized, the dashboard synchronizes the metrics independently of this one-time fetch.
